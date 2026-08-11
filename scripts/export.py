@@ -8,6 +8,7 @@ Usage: python3 scripts/export.py --list
 
 Options:
   -b, --brief           Only user + assistant messages (no tool calls/outputs).
+  -r, --redact          Mask emails, tokens, and absolute paths for safe sharing.
   --since <datetime>    Only include entries at/after this time (ISO 8601 or YYYY-MM-DD).
   --until <datetime>    Only include entries at/before this time.
   --grep <text>         Only include messages whose text contains <text> (case-insensitive);
@@ -15,6 +16,10 @@ Options:
   -a, --append          Incremental export: append only messages newer than the last
                         export. Progress is tracked in "<output>.state.json", so manual
                         edits to the Markdown file are preserved.
+  --format <fmt>        Output format: md (default), html, or obsidian.
+  --sessions <ids>      Merge several sessions into one document (comma-separated ids).
+  -i, --interactive     Interactive picker: choose exact messages to export.
+  --watch [seconds]     Auto-incremental: poll the session and append new messages.
   -l, --list            List recent sessions.
 
 Environment:
