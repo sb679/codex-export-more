@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
 """
 Export a Codex app/CLI session to Markdown.
+
 Usage: python3 scripts/export.py --list
        python3 scripts/export.py <session-id> [output.md] [--brief]
+       python3 scripts/export.py <session-id> [output.md] [options]
+
+Options:
+  -b, --brief           Only user + assistant messages (no tool calls/outputs).
+  --since <datetime>    Only include entries at/after this time (ISO 8601 or YYYY-MM-DD).
+  --until <datetime>    Only include entries at/before this time.
+  --grep <text>         Only include messages whose text contains <text> (case-insensitive);
+                        a matched user message pulls in its full turn (reply + tool calls).
+  -a, --append          Incremental export: append only messages newer than the last
+                        export. Progress is tracked in "<output>.state.json", so manual
+                        edits to the Markdown file are preserved.
+  -l, --list            List recent sessions.
+
+Environment:
+  CODEX_HOME            Codex data root (sessions, archived_sessions, state_5.sqlite).
+                        Defaults to ~/.codex.
 """
 
 import hashlib
@@ -193,7 +210,7 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None):
                 continue
             matched = bool(grep_lower and grep_lower in text.lower())
             if role == "user":
-                keep = (not grep_lower) or matched or in_turn
+                keep = (not grep_lower) or matched
                 in_turn = matched
                 if keep:
                     sections.append(f"## 👤 User\n\n{text}\n")

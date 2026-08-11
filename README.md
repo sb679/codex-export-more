@@ -1,52 +1,88 @@
-# codex-export
+# codex-export-more
 
-Export any **Codex CLI or Codex Desktop** session to a clean Markdown transcript.
+Export Codex（CLI / Desktop）会话为干净的 Markdown 对话稿。
 
-Unlike similar tools, this works with **both** Codex Desktop app sessions and Codex CLI sessions.
+基于 [codex-export](https://github.com/jinghan23/codex-export) 二次开发，在保留原功能的基础上补齐了增量导出、选择性导出、跨平台编码等能力。
 
-Relevant upstream issue: [openai/codex#2880](https://github.com/openai/codex/issues/2880)
+## 特性
 
-## Install (as a Codex skill)
+- 整场会话导出为 Markdown（用户消息 + 助手回复，可选工具调用）
+- `--brief`：只保留用户消息与助手回复，过滤工具调用/系统注入内容
+- `--since / --until`：按时间范围选择性导出
+- `--grep`：按关键词筛选，命中用户提问时自动带上整轮问答
+- `--append`：增量导出，只追加新消息，不覆盖你对 Markdown 的手工修改
+- 支持 `$CODEX_HOME` 环境变量，不再硬编码 `~/.codex`
+- 同一会话多个 rollout 文件自动合并，并按消息 ID 去重
+- 显式 UTF-8 读写，Windows 中文环境无需 `PYTHONUTF8=1`
+- 输出目录自动创建；归档会话（archived_sessions）自动回退查找
 
-```bash
-npx clawhub@latest install codex-export
-```
-
-This places the skill in `.agents/skills/codex-export/`. Codex will automatically pick it up when you ask to export a session.
-
-## How to get a session ID
-
-**Codex Desktop app**: click `···` on any thread → **Copy session ID** (or `⌥⌘C`)
-
-![Copy session ID from Codex Desktop](assets/copy-session-id-dark.jpg)
-
-**Codex CLI**: run `--list` to browse recent sessions and copy the ID shown below each entry.
-
-## Usage
+## 使用方法
 
 ```bash
-# List recent sessions
-python3 .agents/skills/codex-export/scripts/export.py --list
+# 列出最近会话
+python3 scripts/export.py --list
 
-# Export by session ID → stdout
-python3 .agents/skills/codex-export/scripts/export.py <session-id>
+# 整场会话导出（默认含工具调用）
+python3 scripts/export.py <session-id> output.md
 
-# Export to file
-python3 .agents/skills/codex-export/scripts/export.py <session-id> output.md
+# 只保留用户+助手问答
+python3 scripts/export.py <session-id> output.md --brief
 
-# Brief mode: user + assistant only, no tool calls
-python3 .agents/skills/codex-export/scripts/export.py <session-id> output.md --brief
+# 按时间范围
+python3 scripts/export.py <session-id> output.md --since 2026-08-10 --until 2026-08-11 --brief
+
+# 按内容筛选（命中问题会自动带上整轮回答）
+python3 scripts/export.py <session-id> output.md --grep "Typora" --brief
 ```
 
-## Output modes
+### 增量导出（推荐工作流）
 
-| Mode | User | Assistant | Tool calls | Tool outputs |
-|------|------|-----------|------------|--------------|
-| default | ✅ | ✅ | ✅ | ✅ |
-| `--brief` | ✅ | ✅ | ❌ | ❌ |
+```bash
+# 1. 首次导出（文件不存在时 --append 等价于全量导出，并建立检查点）
+python3 scripts/export.py <session-id> notes.md --brief --append
 
-System/developer messages and injected context blocks are always filtered out.
+# 2. 继续聊天，之后再次执行：
+python3 scripts/export.py <session-id> notes.md --brief --append
+#    → 只追加新增消息，手工编辑的内容原样保留
+```
 
-## How sessions are stored
+检查点记录在输出文件旁的 `<输出名>.state.json`。
 
-Codex stores all sessions locally at `~/.codex/sessions/**/*.jsonl`. The index lives in `~/.codex/state_5.sqlite`. No cloud required — everything is on your machine.
+**从旧版本导出的文件接续**：旧文件没有检查点，首次使用 `--append` 时请用 `--since` 指定上次导出时间：
+
+```bash
+python3 scripts/export.py <session-id> old_notes.md --brief --append --since 2026-08-10T16:00:00+08:00
+```
+
+这样只追加该时间点之后的新内容，不会重复。
+
+## 会话存储位置与 `$CODEX_HOME`
+
+Codex 默认把会话保存在 `~/.codex/sessions/**/*.jsonl`（Windows 即 `C:\Users\<你>\.codex\sessions`）。若设置了环境变量 `CODEX_HOME`，数据会改存到 `$CODEX_HOME/sessions`。本工具优先读取 `$CODEX_HOME`，未设置时回退到默认目录。
+
+示例（PowerShell）：
+
+```powershell
+$env:CODEX_HOME = "D:\codex-data"
+python scripts\export.py --list
+```
+
+## 跨平台说明
+
+- Windows / Linux / macOS 均可运行，仅依赖 Python 3 标准库
+- 所有文件读写显式使用 UTF-8，Windows 中文环境不再出现 GBK 编码报错
+- 路径使用 `pathlib` 构建，兼容各平台分隔符
+
+## 回归测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## 开发与回滚预案
+
+见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)：需求映射、提交记录、静态检查、回滚步骤。
+
+## 上游
+
+原始项目：[jinghan23/codex-export](https://github.com/jinghan23/codex-export)
