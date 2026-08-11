@@ -139,7 +139,7 @@ def parse_dt(value):
     try:
         dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
     except ValueError:
-        dt = datetime.strptime(v, "%Y-%m-%d")
+        dt = datetime.strptime(v, "%Y-%m-%d").astimezone()
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
     return dt
@@ -150,7 +150,7 @@ def parse_entry_ts(value):
         return None
     try:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -278,9 +278,9 @@ def render_html(header_lines, sections, title="Codex Session Export"):
         elif "🤖 Codex" in heading:
             body.append(f'<{tag} class="role assistant">🤖 Codex</{tag}>')
         elif "Tool Call" in heading:
-            body.append(f"<h3>🔧 工具调用</h3>")
+            body.append("<h3>🔧 工具调用</h3>")
         elif "Tool Output" in heading:
-            body.append(f"<h3>📤 工具输出</h3>")
+            body.append("<h3>📤 工具输出</h3>")
         elif "📁 Session" in heading:
             body.append(f'<{tag} class="session">📁 {html.escape(heading.split("📁", 1)[1].strip())}</{tag}>')
         else:
@@ -440,7 +440,7 @@ def format_tool_call(payload):
     args = payload.get("arguments", "")
     try:
         args_fmt = json.dumps(json.loads(args), ensure_ascii=False, indent=2)
-    except Exception:
+    except (ValueError, TypeError):
         args_fmt = args
     return f"`{name}`\n```json\n{args_fmt}\n```"
 
@@ -448,7 +448,7 @@ def format_tool_output(payload):
     output = payload.get("output", "")
     try:
         out_fmt = json.dumps(json.loads(output), ensure_ascii=False, indent=2)
-    except Exception:
+    except (ValueError, TypeError):
         out_fmt = output
     # truncate long outputs
     if len(out_fmt) > 2000:
@@ -510,10 +510,10 @@ def build_header(entries, session_id):
             .astimezone()
             .strftime("%Y-%m-%d %H:%M %Z")
         )
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         ts = str(ts_raw)
     lines = [
-        f"# Codex Session Export\n",
+        "# Codex Session Export\n",
         f"- **Session ID:** `{session_id}`",
         f"- **Time:** {ts}",
     ]
@@ -552,9 +552,7 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None, r
             return True
         if since is not None and dt < since:
             return False
-        if until is not None and dt > until:
-            return False
-        return True
+        return not (until is not None and dt > until)
 
     for entry in entries:
         if entry.get("type") != "response_item":
@@ -622,7 +620,7 @@ def read_state(path):
     """Read a checkpoint state file; returns None when missing or invalid."""
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception:
+    except (json.JSONDecodeError, OSError, ValueError, TypeError):
         return None
 
 
@@ -860,8 +858,10 @@ def list_sessions(limit=15):
     print("-" * 80)
     for i, (sid, title, source, ts) in enumerate(rows):
         try:
-            dt = datetime.fromtimestamp(ts / 1000).strftime("%m-%d %H:%M")
-        except Exception:
+            dt = datetime.fromtimestamp(ts / 1000, timezone.utc).astimezone().strftime(
+                "%m-%d %H:%M"
+            )
+        except (ValueError, OverflowError, OSError, TypeError):
             dt = "?"
         short_title = (title or "")[:55].replace("\n", " ")
         if len(title or "") > 55:

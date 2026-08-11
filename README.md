@@ -2,6 +2,8 @@
 
 Export Codex（CLI / Desktop）会话为干净的 Markdown 对话稿。
 
+[![CI](https://github.com/sb679/codex-export-more/actions/workflows/ci.yml/badge.svg)](https://github.com/sb679/codex-export-more/actions/workflows/ci.yml)
+
 基于 [codex-export](https://github.com/jinghan23/codex-export) 二次开发，在保留原功能的基础上补齐了增量导出、选择性导出、跨平台编码等能力。
 
 ## 特性

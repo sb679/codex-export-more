@@ -14,8 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import export as ex  # noqa: E402
-
+import export as ex
 
 SESSION_ID = "019f-test-0000-0000-000000000001"
 SESSION_ID2 = "019f-test-0000-0000-000000000002"
@@ -110,8 +109,7 @@ class ExportTestCase(unittest.TestCase):
             name or f"rollout-2026-08-10T00-00-00-{session_id}.jsonl"
         )
         with open(path, "w", encoding="utf-8") as f:
-            for entry in entries:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.writelines(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
         return path
 
     def export_text(self, out_path, **kwargs):
