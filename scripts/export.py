@@ -133,6 +133,47 @@ def strip_injected_blocks(text):
     return _INJECTED_BLOCK_RE.sub("", text)
 
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TOKEN_ASSIGN_RE = re.compile(
+    r"(?i)\b(access_token|api[_-]?key|token|secret|password|authorization)\b"
+    r"[=:]\s*[A-Za-z0-9._\-]{6,}"
+)
+_SK_TOKEN_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}\b")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}")
+_HEX_RUN_RE = re.compile(r"\b[0-9a-f]{32,}\b")
+_BASE64_RUN_RE = re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b")
+_WINDOWS_PATH_RE = re.compile(r"(?i)([A-Za-z]:\\)([^\s<>\"']+)")
+_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9])((?:/|~/)(?:[^\s<>\"']+/)+[^\s<>\"']+)")
+
+
+def _mask_windows_path(m):
+    drive, rest = m.group(1), m.group(2)
+    parts = [p for p in rest.split("\\") if p]
+    tail = parts[-1] if len(parts) > 1 else "***"
+    return f"{drive}***\\{tail}"
+
+
+def _mask_unix_path(m):
+    path = m.group(1)
+    prefix = "~/" if path.startswith("~/") else "/"
+    parts = [p for p in path[len(prefix):].split("/") if p]
+    tail = parts[-1] if len(parts) > 1 else "***"
+    return f"{prefix}***/{tail}"
+
+
+def redact_text(text):
+    """Mask emails, tokens, and absolute paths for safe sharing."""
+    text = _TOKEN_ASSIGN_RE.sub(lambda m: m.group(1) + "=***", text)
+    text = _SK_TOKEN_RE.sub("sk-***", text)
+    text = _BEARER_RE.sub("Bearer ***", text)
+    text = _HEX_RUN_RE.sub("***", text)
+    text = _BASE64_RUN_RE.sub("***", text)
+    text = _EMAIL_RE.sub("***@***", text)
+    text = _WINDOWS_PATH_RE.sub(_mask_windows_path, text)
+    text = _UNIX_PATH_RE.sub(_mask_unix_path, text)
+    return text
+
+
 def get_text(content):
     """Extract readable text from content list."""
     if not isinstance(content, list):
@@ -202,7 +243,7 @@ def build_header(entries, session_id):
     return lines
 
 
-def generate_sections(entries, brief=False, since=None, until=None, grep=None):
+def generate_sections(entries, brief=False, since=None, until=None, grep=None, redact=False):
     """Render exportable entries to Markdown sections.
 
     - since/until: keep only entries inside the time window.
@@ -238,6 +279,8 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None):
             text = get_text(p.get("content"))
             if not text:
                 continue
+            if redact:
+                text = redact_text(text)
             matched = bool(grep_lower and grep_lower in text.lower())
             if role == "user":
                 keep = (not grep_lower) or matched
@@ -251,10 +294,16 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None):
 
         elif ptype == "function_call" and not brief:
             if not grep_lower or in_turn:
-                sections.append("### 🔧 Tool Call\n\n" + format_tool_call(p) + "\n")
+                text = format_tool_call(p)
+                if redact:
+                    text = redact_text(text)
+                sections.append("### 🔧 Tool Call\n\n" + text + "\n")
         elif ptype == "function_call_output" and not brief:
             if not grep_lower or in_turn:
-                sections.append("### 📤 Tool Output\n\n" + format_tool_output(p) + "\n")
+                text = format_tool_output(p)
+                if redact:
+                    text = redact_text(text)
+                sections.append("### 📤 Tool Output\n\n" + text + "\n")
 
     return sections
 
@@ -292,7 +341,7 @@ def write_state(path, state):
     )
 
 
-def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False):
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False, redact=False):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -352,7 +401,8 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             entries_filtered = entries
 
         sections = generate_sections(
-            entries_filtered, brief=brief, since=since, until=until, grep=grep
+            entries_filtered, brief=brief, since=since, until=until, grep=grep,
+            redact=redact,
         )
         if sections:
             body = "\n".join(sections)
@@ -379,7 +429,7 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         return
 
     sections = generate_sections(
-        entries, brief=brief, since=since, until=until, grep=grep
+        entries, brief=brief, since=since, until=until, grep=grep, redact=redact
     )
     result = "\n".join(build_header(entries, session_id) + sections)
 
@@ -439,6 +489,7 @@ if __name__ == "__main__":
 
     brief = "--brief" in flags or "-b" in flags
     append = "--append" in flags or "-a" in flags
+    redact = "--redact" in flags or "-r" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
@@ -448,7 +499,7 @@ if __name__ == "__main__":
         print("Usage:")
         print("  python3 scripts/export.py --list")
         print("  python3 scripts/export.py <session-id> [output.md] [options]")
-        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>, --append")
+        print("Options: --brief, --redact, --since <datetime>, --until <datetime>, --grep <text>, --append")
         sys.exit(1)
 
     session_id = positionals[0]
@@ -456,4 +507,5 @@ if __name__ == "__main__":
     since = parse_dt(values["--since"]) if "--since" in values else None
     until = parse_dt(values["--until"]) if "--until" in values else None
     grep = values.get("--grep")
-    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep, append=append)
+    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
+           append=append, redact=redact)

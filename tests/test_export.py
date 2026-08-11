@@ -262,6 +262,34 @@ class ExportTestCase(unittest.TestCase):
         # the message that was only an injected block must not appear as blank section
         self.assertNotIn("## 👤 User\n\n##", text)
 
+    def test_redact_masks_sensitive_content(self):
+        sensitive = [
+            meta(),
+            msg(
+                "user",
+                "邮箱 user@example.com token sk-abc123456789 "
+                "路径 D:\\Users\\EDY\\secret\\file.py 和 /home/edy/secret/file.py",
+                "2026-08-10T09:12:40.234Z",
+                "r1",
+            ),
+            msg("assistant", "你的 token 是 sk-xyz987654321，别外发。", "2026-08-10T09:12:42.362Z", "r2"),
+        ]
+        self.write_rollout(sensitive)
+
+        plain = self.export_text(Path(self._tmp.name) / "plain.md", brief=True)
+        self.assertIn("user@example.com", plain)
+        self.assertIn("sk-abc123456789", plain)
+        self.assertIn("D:\\Users\\EDY\\secret\\file.py", plain)
+
+        redacted = self.export_text(Path(self._tmp.name) / "redacted.md", brief=True, redact=True)
+        self.assertNotIn("user@example.com", redacted)
+        self.assertNotIn("sk-abc123456789", redacted)
+        self.assertNotIn("sk-xyz987654321", redacted)
+        self.assertNotIn("Users\\EDY", redacted)
+        self.assertNotIn("/home/edy/", redacted)
+        self.assertIn("D:\\***\\file.py", redacted)
+        self.assertIn("/***/file.py", redacted)
+
 
 if __name__ == "__main__":
     unittest.main()
