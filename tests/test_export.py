@@ -435,6 +435,17 @@ class ExportTestCase(unittest.TestCase):
         self.assertIn("第二个会话的问题", text)
         self.assertNotIn("如何发布文章？", text)
 
+    def test_watch_loop_runs_once_then_stops(self):
+        self.write_rollout(BASE_ENTRIES[:2])
+        out = Path(self._tmp.name) / "watch.md"
+
+        def boom(seconds):
+            raise KeyboardInterrupt
+
+        ex.watch_loop(SESSION_ID, str(out), interval=1, brief=True, sleep_fn=boom)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("如何发布文章？", text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -723,6 +724,26 @@ def export_merged(session_ids, out_path=None, brief=False, since=None, until=Non
         print(result)
 
 
+def watch_loop(session_id, out_path, interval=30, brief=False, since=None, until=None,
+               grep=None, redact=False, fmt="md", sleep_fn=time.sleep):
+    """Poll the session periodically and append new messages (Ctrl+C to stop)."""
+    print(f"Watch mode: polling session {session_id} every {interval}s (Ctrl+C 停止)")
+    while True:
+        try:
+            export(
+                session_id, out_path, brief=brief, since=since, until=until,
+                grep=grep, append=True, redact=redact, fmt=fmt,
+            )
+        except KeyboardInterrupt:
+            print("\nWatch mode stopped.")
+            break
+        try:
+            sleep_fn(interval)
+        except KeyboardInterrupt:
+            print("\nWatch mode stopped.")
+            break
+
+
 def list_sessions(limit=15):
     db = get_codex_home() / "state_5.sqlite"
     if not db.exists():
@@ -762,6 +783,13 @@ if __name__ == "__main__":
                 sys.exit(1)
             values[a] = argv[i + 1]
             i += 2
+        elif a == "--watch":
+            flags.append(a)
+            if i + 1 < len(argv) and argv[i + 1].isdigit():
+                values["--watch"] = int(argv[i + 1])
+                i += 2
+            else:
+                i += 1
         elif a.startswith("-"):
             flags.append(a)
             i += 1
@@ -804,6 +832,18 @@ if __name__ == "__main__":
         export_merged(
             session_ids, merged_out, brief=brief, since=since, until=until,
             grep=grep, redact=redact, fmt=fmt,
+        )
+        sys.exit(0)
+
+    if "--watch" in flags:
+        if not out_path:
+            print("ERROR: --watch requires an output file path", file=sys.stderr)
+            sys.exit(1)
+        watch_loop(
+            session_id, out_path,
+            interval=values.get("--watch", 30),
+            brief=brief, since=since, until=until, grep=grep,
+            redact=redact, fmt=fmt,
         )
         sys.exit(0)
 
