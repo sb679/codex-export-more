@@ -212,7 +212,40 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None):
     return sections
 
 
-def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None):
+def last_position_of(entries):
+    """Return (max_timestamp, [ids]) of the newest response_item entries."""
+    max_ts = None
+    max_ids = []
+    for entry in entries:
+        if entry.get("type") != "response_item":
+            continue
+        ts_str = str(entry.get("timestamp") or "")
+        if max_ts is None or ts_str > max_ts:
+            max_ts = ts_str
+            max_ids = []
+        if ts_str == max_ts:
+            eid = (entry.get("payload") or {}).get("id")
+            if eid:
+                max_ids.append(eid)
+    return max_ts, max_ids
+
+
+def read_state(path):
+    """Read a checkpoint state file; returns None when missing or invalid."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def write_state(path, state):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -223,6 +256,81 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         sys.exit(1)
 
     entries = load_entries(paths)
+
+    if append:
+        if not out_path:
+            print("ERROR: --append requires an output file path", file=sys.stderr)
+            sys.exit(1)
+        out = Path(out_path)
+        state_path = out.with_name(out.name + ".state.json")
+        state = read_state(state_path)
+        last_ts = None
+        last_ids = set()
+
+        def after_checkpoint(entry):
+            if entry.get("type") != "response_item":
+                return False
+            ts_str = str(entry.get("timestamp") or "")
+            if not last_ts or ts_str > last_ts:
+                return True
+            if ts_str == last_ts:
+                eid = (entry.get("payload") or {}).get("id")
+                return eid not in last_ids
+            return False
+
+        if state and state.get("session_id") == session_id:
+            last_ts = state.get("last_timestamp")
+            last_ids = set(state.get("last_ids") or [])
+            entries_filtered = [e for e in entries if after_checkpoint(e)]
+        elif out.exists():
+            if since is not None:
+                last_ts = since.astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%f"
+                )[:-3] + "Z"
+                print(
+                    f"Using --since {since.isoformat()} as the initial checkpoint "
+                    f"for the existing file.",
+                    file=sys.stderr,
+                )
+                entries_filtered = [e for e in entries if after_checkpoint(e)]
+            else:
+                print(
+                    "WARNING: no checkpoint for this file; assuming it is up to date "
+                    "and recording the current position. Re-run without --append "
+                    "to regenerate the file with the latest messages.",
+                    file=sys.stderr,
+                )
+                entries_filtered = []
+        else:
+            entries_filtered = entries
+
+        sections = generate_sections(
+            entries_filtered, brief=brief, since=since, until=until, grep=grep
+        )
+        if sections:
+            body = "\n".join(sections)
+            if out.exists():
+                existing = out.read_text(encoding="utf-8")
+                text = existing.rstrip("\n") + "\n\n" + body + "\n"
+            else:
+                text = "\n".join(build_header(entries, session_id)) + "\n" + body + "\n"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            print(f"Incremental export appended {len(sections)} section(s) to: {out}")
+        else:
+            print(f"Incremental export: no new messages for session {session_id}")
+
+        max_ts, max_ids = last_position_of(entries)
+        write_state(state_path, {
+            "session_id": session_id,
+            "out_path": str(out),
+            "brief": brief,
+            "last_timestamp": max_ts,
+            "last_ids": max_ids,
+            "updated_at": datetime.now().astimezone().isoformat(),
+        })
+        return
+
     sections = generate_sections(
         entries, brief=brief, since=since, until=until, grep=grep
     )
@@ -283,6 +391,7 @@ if __name__ == "__main__":
             i += 1
 
     brief = "--brief" in flags or "-b" in flags
+    append = "--append" in flags or "-a" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
@@ -292,7 +401,7 @@ if __name__ == "__main__":
         print("Usage:")
         print("  python3 scripts/export.py --list")
         print("  python3 scripts/export.py <session-id> [output.md] [options]")
-        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>")
+        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>, --append")
         sys.exit(1)
 
     session_id = positionals[0]
@@ -300,4 +409,4 @@ if __name__ == "__main__":
     since = parse_dt(values["--since"]) if "--since" in values else None
     until = parse_dt(values["--until"]) if "--until" in values else None
     grep = values.get("--grep")
-    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep)
+    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep, append=append)
