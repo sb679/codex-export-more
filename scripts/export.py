@@ -270,6 +270,101 @@ def render_obsidian(header_lines, sections, session_id):
     return frontmatter + "\n".join(header_lines + sections)
 
 
+def entry_preview(entry, index):
+    """Human-readable one-line preview for the interactive picker."""
+    p = entry.get("payload") or {}
+    ptype = p.get("type")
+    role = p.get("role")
+    ts = str(entry.get("timestamp") or "")[11:19]
+    if ptype == "message":
+        label = "👤" if role == "user" else "🤖"
+        text = get_text(p.get("content")).replace("\n", " ")
+        preview = text[:60]
+    elif ptype == "function_call":
+        label = "🔧"
+        preview = p.get("name", "tool")
+    else:
+        label = "📤"
+        preview = str(p.get("output") or "")[:60].replace("\n", " ")
+    return f"[{index:>3}] {label} {ts} {preview}"
+
+
+def entry_search_text(entry):
+    p = entry.get("payload") or {}
+    ptype = p.get("type")
+    if ptype == "message":
+        return get_text(p.get("content"))
+    if ptype == "function_call":
+        return p.get("name", "") + " " + p.get("arguments", "")
+    return str(p.get("output") or "")
+
+
+def interactive_select(entries, input_fn=input, print_fn=print):
+    """Lightweight interactive picker: choose messages to export."""
+    selectable = [
+        e for e in entries
+        if e.get("type") == "response_item"
+        and (e.get("payload") or {}).get("type")
+        in ("message", "function_call", "function_call_output")
+    ]
+    if not selectable:
+        print_fn("没有可选择的导出消息。")
+        return []
+
+    selected = set()
+    view = list(range(len(selectable)))
+
+    def toggle(i):
+        if i in selected:
+            selected.discard(i)
+        else:
+            selected.add(i)
+
+    while True:
+        print_fn("\n=== 可导出消息 ===")
+        for i in view:
+            marker = "✓" if i in selected else " "
+            print_fn(f"{marker} {entry_preview(selectable[i], i + 1)}")
+        print_fn(
+            "命令: 序号/范围(1,3,5-8)切换 | a全选 | /词过滤 | *重置过滤 | d完成"
+        )
+        raw = input_fn("> ").strip()
+        if raw in ("d", "D", ""):
+            break
+        if raw.lower() == "a":
+            selected = set(view)
+        elif raw == "*":
+            view = list(range(len(selectable)))
+        elif raw.startswith("/"):
+            kw = raw[1:].lower()
+            view = [
+                i for i in range(len(selectable))
+                if kw in entry_search_text(selectable[i]).lower()
+            ]
+        else:
+            for token in re.split(r"[,\s]+", raw):
+                if not token:
+                    continue
+                if "-" in token:
+                    try:
+                        lo_s, hi_s = token.split("-", 1)
+                        lo, hi = int(lo_s), int(hi_s)
+                        for x in range(lo, hi + 1):
+                            if 1 <= x <= len(selectable):
+                                toggle(x - 1)
+                    except ValueError:
+                        pass
+                else:
+                    try:
+                        x = int(token)
+                        if 1 <= x <= len(selectable):
+                            toggle(x - 1)
+                    except ValueError:
+                        pass
+
+    return [selectable[i] for i in sorted(selected)]
+
+
 def get_text(content):
     """Extract readable text from content list."""
     if not isinstance(content, list):
@@ -438,7 +533,7 @@ def write_state(path, state):
 
 
 def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None,
-           append=False, redact=False, fmt="md"):
+           append=False, redact=False, fmt="md", interactive=False, input_fn=None):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -449,6 +544,16 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         sys.exit(1)
 
     entries = load_entries(paths)
+
+    if interactive:
+        if append:
+            print("ERROR: --interactive cannot be combined with --append", file=sys.stderr)
+            sys.exit(1)
+        entries = interactive_select(
+            entries, input_fn=input_fn or input, print_fn=print
+        )
+        # selection is explicit: disable automatic filters for the chosen entries
+        brief, since, until, grep = False, None, None, None
 
     if append:
         if not out_path:
@@ -606,6 +711,7 @@ if __name__ == "__main__":
     brief = "--brief" in flags or "-b" in flags
     append = "--append" in flags or "-a" in flags
     redact = "--redact" in flags or "-r" in flags
+    interactive = "--interactive" in flags or "-i" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
@@ -628,4 +734,4 @@ if __name__ == "__main__":
         print(f"ERROR: unsupported --format '{fmt}' (use md, html, or obsidian)", file=sys.stderr)
         sys.exit(1)
     export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
-           append=append, redact=redact, fmt=fmt)
+           append=append, redact=redact, fmt=fmt, interactive=interactive)

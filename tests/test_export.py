@@ -339,6 +339,50 @@ class ExportTestCase(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.export_text(out, brief=True, fmt="html", append=True)
 
+    def test_interactive_select_picks_entries(self):
+        self.write_rollout(BASE_ENTRIES)
+        entries = ex.load_entries(ex.find_rollouts(SESSION_ID))
+        answers = iter(["1", "3", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        payloads = [(e.get("payload") or {}).get("type") for e in selected]
+        texts = [
+            ex.get_text((e.get("payload") or {}).get("content"))
+            for e in selected
+            if (e.get("payload") or {}).get("type") == "message"
+        ]
+        self.assertIn("如何发布文章？", texts)
+        self.assertIn("function_call", payloads)
+        self.assertNotIn("再讲一下编码问题", texts)
+
+    def test_interactive_select_toggle_and_all(self):
+        self.write_rollout(BASE_ENTRIES)
+        entries = ex.load_entries(ex.find_rollouts(SESSION_ID))
+        answers = iter(["1", "1", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        self.assertEqual(selected, [])
+
+        answers = iter(["a", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        self.assertGreaterEqual(len(selected), 6)
+
+    def test_interactive_export_end_to_end(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "picked.md"
+        answers = iter(["1", "d"])
+        ex.export(
+            SESSION_ID, str(out), interactive=True,
+            input_fn=lambda prompt: next(answers),
+        )
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("如何发布文章？", text)
+        self.assertNotIn("我来处理发布流程。", text)
+
 
 if __name__ == "__main__":
     unittest.main()
