@@ -6,8 +6,9 @@
     "codex-export-more": "bin/codex-export-more.js"
   },
   "files": [
-    "bin",
-    "scripts",
+    "bin/codex-export-more.js",
+    "scripts/export.py",
+    "scripts/__init__.py",
     "README.md",
     "SKILL.md"
   ],
