@@ -66,6 +66,26 @@ def load_entries(paths):
     entries.sort(key=lambda e: str(e.get("timestamp") or ""))
     return entries
 
+def parse_dt(value):
+    """Parse a --since/--until value; naive values are treated as local time."""
+    v = str(value).strip()
+    try:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        dt = datetime.strptime(v, "%Y-%m-%d")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt
+
+def parse_entry_ts(value):
+    """Parse a rollout entry timestamp; returns None if unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
 def get_text(content):
     """Extract readable text from content list."""
     if not isinstance(content, list):
@@ -104,7 +124,95 @@ def format_tool_output(payload):
         out_fmt = out_fmt[:2000] + "\n... (truncated)"
     return f"```\n{out_fmt}\n```"
 
-def export(session_id, out_path=None, brief=False):
+def build_header(entries, session_id):
+    meta = next((e for e in entries if e.get("type") == "session_meta"), {})
+    meta_p = meta.get("payload", {})
+    cwd = meta_p.get("cwd", "")
+    model = meta_p.get("model_provider", "")
+    originator = meta_p.get("originator", "")
+    ts_raw = meta_p.get("timestamp", "")
+    try:
+        ts = (
+            datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M %Z")
+        )
+    except Exception:
+        ts = str(ts_raw)
+    lines = [
+        f"# Codex Session Export\n",
+        f"- **Session ID:** `{session_id}`",
+        f"- **Time:** {ts}",
+    ]
+    if originator:
+        lines.append(f"- **Source:** {originator}")
+    if cwd:
+        lines.append(f"- **Workspace:** `{cwd}`")
+    if model:
+        lines.append(f"- **Model:** {model}")
+    lines.append("")
+    lines.append("---\n")
+    return lines
+
+
+def generate_sections(entries, brief=False, since=None, until=None, grep=None):
+    """Render exportable entries to Markdown sections.
+
+    - since/until: keep only entries inside the time window.
+    - grep: keep only messages whose text contains the keyword (case-insensitive);
+      a matched user message pulls in its full turn (reply + tool calls).
+    """
+    grep_lower = grep.lower() if grep else None
+    in_turn = False
+    sections = []
+
+    def in_window(entry):
+        dt = parse_entry_ts(entry.get("timestamp"))
+        if dt is None:
+            return True
+        if since is not None and dt < since:
+            return False
+        if until is not None and dt > until:
+            return False
+        return True
+
+    for entry in entries:
+        if entry.get("type") != "response_item":
+            continue
+        p = entry.get("payload") or {}
+        role = p.get("role")
+        ptype = p.get("type")
+
+        if not in_window(entry):
+            in_turn = False
+            continue
+
+        if ptype == "message":
+            text = get_text(p.get("content"))
+            if not text:
+                continue
+            matched = bool(grep_lower and grep_lower in text.lower())
+            if role == "user":
+                keep = (not grep_lower) or matched or in_turn
+                in_turn = matched
+                if keep:
+                    sections.append(f"## 👤 User\n\n{text}\n")
+            elif role == "assistant":
+                if (not grep_lower) or matched or in_turn:
+                    sections.append(f"## 🤖 Codex\n\n{text}\n")
+            # developer / system messages are intentionally skipped
+
+        elif ptype == "function_call" and not brief:
+            if not grep_lower or in_turn:
+                sections.append("### 🔧 Tool Call\n\n" + format_tool_call(p) + "\n")
+        elif ptype == "function_call_output" and not brief:
+            if not grep_lower or in_turn:
+                sections.append("### 📤 Tool Output\n\n" + format_tool_output(p) + "\n")
+
+    return sections
+
+
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -115,73 +223,15 @@ def export(session_id, out_path=None, brief=False):
         sys.exit(1)
 
     entries = load_entries(paths)
-
-    # pull session meta
-    meta = next((e for e in entries if e.get("type") == "session_meta"), {})
-    meta_p = meta.get("payload", {})
-    title = meta_p.get("first_user_message") or session_id
-    cwd = meta_p.get("cwd", "")
-    model = meta_p.get("model_provider", "")
-    originator = meta_p.get("originator", "")
-    ts_raw = meta_p.get("timestamp", "")
-    try:
-        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M %Z")
-    except Exception:
-        ts = ts_raw
-
-    lines = []
-    lines.append(f"# Codex Session Export\n")
-    lines.append(f"- **Session ID:** `{session_id}`")
-    lines.append(f"- **Time:** {ts}")
-    if originator: lines.append(f"- **Source:** {originator}")
-    if cwd: lines.append(f"- **Workspace:** `{cwd}`")
-    if model: lines.append(f"- **Model:** {model}")
-    lines.append("")
-    lines.append("---\n")
-
-    pending_user_text = []
-    first_user_done = False
-
-    for entry in entries:
-        etype = entry.get("type")
-
-        if etype == "response_item":
-            p = entry["payload"]
-            role = p.get("role")
-            ptype = p.get("type")
-            content = p.get("content")
-
-            if role == "user" and ptype == "message":
-                text = get_text(content)
-                if text:
-                    if not first_user_done:
-                        # first user message = the actual task prompt
-                        lines.append(f"## 👤 User\n\n{text}\n")
-                        first_user_done = True
-                    else:
-                        lines.append(f"## 👤 User\n\n{text}\n")
-
-            elif role == "assistant" and ptype == "message":
-                text = get_text(content)
-                if text:
-                    lines.append(f"## 🤖 Codex\n\n{text}\n")
-
-            elif ptype == "function_call" and not brief:
-                text = format_tool_call(p)
-                lines.append(f"### 🔧 Tool Call\n\n{text}\n")
-
-            elif ptype == "function_call_output" and not brief:
-                text = format_tool_output(p)
-                lines.append(f"### 📤 Tool Output\n\n{text}\n")
-
-            # skip reasoning, developer system messages
-
-    result = "\n".join(lines)
+    sections = generate_sections(
+        entries, brief=brief, since=since, until=until, grep=grep
+    )
+    result = "\n".join(build_header(entries, session_id) + sections)
 
     if out_path:
         out = Path(out_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(result, encoding="utf-8")
+        out.write_text(result + "\n", encoding="utf-8")
         print(f"Exported to: {out_path}")
     else:
         print(result)
@@ -212,20 +262,42 @@ def list_sessions(limit=15):
 
 
 if __name__ == "__main__":
-    flags = [a for a in sys.argv[1:] if a.startswith("-")]
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    positionals = []
+    flags = []
+    values = {}
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--since", "--until", "--grep"):
+            if i + 1 >= len(argv):
+                print(f"ERROR: {a} requires a value", file=sys.stderr)
+                sys.exit(1)
+            values[a] = argv[i + 1]
+            i += 2
+        elif a.startswith("-"):
+            flags.append(a)
+            i += 1
+        else:
+            positionals.append(a)
+            i += 1
+
     brief = "--brief" in flags or "-b" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
         sys.exit(0)
 
-    if len(args) < 1:
+    if len(positionals) < 1:
         print("Usage:")
         print("  python3 scripts/export.py --list")
-        print("  python3 scripts/export.py <session-id> [output.md] [--brief]")
+        print("  python3 scripts/export.py <session-id> [output.md] [options]")
+        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>")
         sys.exit(1)
 
-    session_id = args[0]
-    out_path = args[1] if len(args) > 1 else None
-    export(session_id, out_path, brief=brief)
+    session_id = positionals[0]
+    out_path = positionals[1] if len(positionals) > 1 else None
+    since = parse_dt(values["--since"]) if "--since" in values else None
+    until = parse_dt(values["--until"]) if "--until" in values else None
+    grep = values.get("--grep")
+    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep)
