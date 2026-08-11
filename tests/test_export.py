@@ -232,6 +232,36 @@ class ExportTestCase(unittest.TestCase):
         text = self.export_text(out, brief=True)
         self.assertIn("如何发布文章？", text)
 
+    def test_injected_blocks_are_stripped(self):
+        noisy = [
+            meta(),
+            msg(
+                "user",
+                '<app-context>\n# Codex desktop context\n- some injected text\n</app-context>\n\n'
+                '<in-app-browser-context source="ambient-ui-state">\nambient junk\n</in-app-browser-context>\n\n'
+                "真实提问：如何保存对话？",
+                "2026-08-10T09:12:40.234Z",
+                "n1",
+            ),
+            msg("assistant", "用导出工具即可。", "2026-08-10T09:12:42.362Z", "n2"),
+            msg(
+                "user",
+                "<environment_context>\n一些环境噪音\n</environment_context>",
+                "2026-08-10T09:12:45.000Z",
+                "n3",
+            ),
+        ]
+        self.write_rollout(noisy)
+        out = Path(self._tmp.name) / "noise.md"
+        text = self.export_text(out, brief=True)
+        self.assertIn("真实提问：如何保存对话？", text)
+        self.assertNotIn("Codex desktop context", text)
+        self.assertNotIn("ambient junk", text)
+        self.assertNotIn("环境噪音", text)
+        self.assertIn("用导出工具即可。", text)
+        # the message that was only an injected block must not appear as blank section
+        self.assertNotIn("## 👤 User\n\n##", text)
+
 
 if __name__ == "__main__":
     unittest.main()

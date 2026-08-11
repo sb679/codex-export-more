@@ -25,6 +25,7 @@ Environment:
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -103,6 +104,35 @@ def parse_entry_ts(value):
     except Exception:
         return None
 
+
+_INJECTED_TAGS = (
+    "app-context",
+    "in-app-browser-context",
+    "environment_context",
+    "permissions instructions",
+    "user_instructions",
+    "system-reminder",
+)
+
+_INJECTED_BLOCK_RE = re.compile(
+    r"<(?P<tag>" + "|".join(map(re.escape, _INJECTED_TAGS)) + r")[^>]*>.*?</(?P=tag)>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_UNCLOSED_PREFIXES = (
+    "<permissions instructions>",
+    "<environment_context>",
+    "<app-context>",
+    "<in-app-browser-context",
+    "# AGENTS.md instructions",
+)
+
+
+def strip_injected_blocks(text):
+    """Remove injected system blocks (e.g. <app-context>...</app-context>)."""
+    return _INJECTED_BLOCK_RE.sub("", text)
+
+
 def get_text(content):
     """Extract readable text from content list."""
     if not isinstance(content, list):
@@ -111,11 +141,11 @@ def get_text(content):
     for c in content:
         t = c.get("type", "")
         if t in ("input_text", "output_text", "text"):
-            text = c.get("text", "").strip()
-            # skip system-injected blocks (permissions, AGENTS.md instructions)
-            if (text.startswith("<permissions instructions>")
-                    or text.startswith("# AGENTS.md instructions")
-                    or text.startswith("<environment_context>")):
+            text = strip_injected_blocks(c.get("text", "")).strip()
+            if not text:
+                continue
+            # drop messages that are entirely an unclosed injected block
+            if text.startswith(_UNCLOSED_PREFIXES):
                 continue
             if text:
                 parts.append(text)
