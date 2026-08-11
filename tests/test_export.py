@@ -290,6 +290,55 @@ class ExportTestCase(unittest.TestCase):
         self.assertIn("D:\\***\\file.py", redacted)
         self.assertIn("/***/file.py", redacted)
 
+    def test_html_format(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.html"
+        text = self.export_text(out, brief=True, fmt="html")
+        self.assertTrue(text.startswith("<!doctype html>"))
+        self.assertIn('<h2 class="role user">', text)
+        self.assertIn('<h2 class="role assistant">', text)
+        self.assertIn(SESSION_ID, text)
+        self.assertIn("如何发布文章？", text)
+
+    def test_html_escapes_content(self):
+        evil = [
+            meta(),
+            msg("user", "<script>alert(1)</script> 提问 & 回答", "2026-08-10T09:12:40.234Z", "h1"),
+            msg("assistant", "安全导出。", "2026-08-10T09:12:42.362Z", "h2"),
+        ]
+        self.write_rollout(evil)
+        out = Path(self._tmp.name) / "evil.html"
+        text = self.export_text(out, brief=True, fmt="html")
+        self.assertNotIn("<script>alert(1)</script>", text)
+        self.assertIn("&lt;script&gt;", text)
+
+    def test_obsidian_format(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.md"
+        text = self.export_text(out, brief=True, fmt="obsidian")
+        self.assertTrue(text.startswith("---\n"))
+        self.assertIn(f'session_id: "{SESSION_ID}"', text)
+        self.assertIn("- codex", text)
+        self.assertIn("如何发布文章？", text)
+
+    def test_obsidian_append_keeps_frontmatter_once(self):
+        self.write_rollout(BASE_ENTRIES[:2])
+        out = Path(self._tmp.name) / "obs.md"
+        first = self.export_text(out, brief=True, fmt="obsidian", append=True)
+        self.assertTrue(first.startswith("---\n"))
+        self.assertEqual(first.count("session_id:"), 1)
+        self.write_rollout(BASE_ENTRIES)
+        second = self.export_text(out, brief=True, fmt="obsidian", append=True)
+        self.assertEqual(second.count("session_id:"), 1)
+        self.assertIn("再讲一下编码问题", second)
+
+    def test_html_append_rejected(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.html"
+        self.export_text(out, brief=True, fmt="html")
+        with self.assertRaises(SystemExit):
+            self.export_text(out, brief=True, fmt="html", append=True)
+
 
 if __name__ == "__main__":
     unittest.main()

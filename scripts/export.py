@@ -23,6 +23,7 @@ Environment:
 """
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -172,6 +173,101 @@ def redact_text(text):
     text = _WINDOWS_PATH_RE.sub(_mask_windows_path, text)
     text = _UNIX_PATH_RE.sub(_mask_unix_path, text)
     return text
+
+
+def md_fragment_to_html(fragment):
+    """Convert the small Markdown subset we emit into HTML."""
+    parts = re.split(r"(```[^\n]*\n.*?```)", fragment, flags=re.DOTALL)
+    out = []
+    for part in parts:
+        if part.startswith("```"):
+            lines = part.strip().splitlines()
+            lang = lines[0][3:].strip() if lines else ""
+            code = "\n".join(lines[1:-1])
+            cls = f' class="language-{html.escape(lang)}"' if lang else ""
+            out.append(f"<pre><code{cls}>{html.escape(code)}</code></pre>")
+        else:
+            for para in part.split("\n\n"):
+                para = para.strip()
+                if not para:
+                    continue
+                escaped = html.escape(para).replace("\n", "<br>")
+                escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+                out.append(f"<p>{escaped}</p>")
+    return "\n".join(out)
+
+
+def render_html(header_lines, sections, title="Codex Session Export"):
+    """Render header + sections into a standalone HTML document."""
+    body = []
+    for line in header_lines:
+        line = line.rstrip()
+        if not line or line == "---":
+            continue
+        if line.startswith("# "):
+            body.append(f"<h1>{html.escape(line[2:])}</h1>")
+        elif line.startswith("- **"):
+            m = re.match(r"- \*\*(.+?)\*\*: (.*)", line)
+            if m:
+                body.append(f"<li><b>{html.escape(m.group(1))}:</b> {md_fragment_to_html(m.group(2))}</li>")
+            else:
+                body.append(f"<li>{md_fragment_to_html(line[2:])}</li>")
+        else:
+            body.append(md_fragment_to_html(line))
+    if body:
+        body.insert(0, '<ul class="meta">')
+        body.insert(0, "<h2>会话信息</h2>")
+        body.append("</ul>")
+    for section in sections:
+        section = section.rstrip("\n")
+        lines = section.split("\n", 1)
+        heading = lines[0]
+        rest = lines[1] if len(lines) > 1 else ""
+        if heading.startswith("## 👤 User"):
+            body.append('<h2 class="role user">👤 用户</h2>')
+        elif heading.startswith("## 🤖 Codex"):
+            body.append('<h2 class="role assistant">🤖 Codex</h2>')
+        elif heading.startswith("### 🔧 Tool Call"):
+            body.append("<h3>🔧 工具调用</h3>")
+        elif heading.startswith("### 📤 Tool Output"):
+            body.append("<h3>📤 工具输出</h3>")
+        else:
+            body.append(f"<h2>{html.escape(heading.lstrip('#').strip())}</h2>")
+        body.append(md_fragment_to_html(rest))
+
+    return (
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        f"<title>{html.escape(title)}</title>\n"
+        "<style>\n"
+        "body{font-family:system-ui,'Microsoft YaHei',sans-serif;max-width:860px;"
+        "margin:0 auto;padding:24px;line-height:1.7;color:#1f2937;background:#fff;}\n"
+        "h1{font-size:24px;border-bottom:2px solid #e2e8f0;padding-bottom:8px;}\n"
+        "h2.role{font-size:15px;padding:6px 10px;border-radius:6px;margin-top:24px;}\n"
+        "h2.user{background:#eff6ff;color:#1d4ed8;}\n"
+        "h2.assistant{background:#f0fdf4;color:#15803d;}\n"
+        "h3{font-size:14px;color:#64748b;margin-top:16px;}\n"
+        "pre{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;"
+        "padding:12px;overflow-x:auto;}\n"
+        "code{font-family:ui-monospace,Consolas,monospace;font-size:13px;}\n"
+        "p{white-space:pre-wrap;margin:8px 0;}\n"
+        ".meta{list-style:none;padding:0;color:#475569;font-size:14px;}\n"
+        "</style>\n</head>\n<body>\n"
+        + "\n".join(body)
+        + "\n</body>\n</html>\n"
+    )
+
+
+def render_obsidian(header_lines, sections, session_id):
+    """Render header + sections with Obsidian YAML frontmatter."""
+    frontmatter = (
+        "---\n"
+        f'title: "Codex Session {session_id}"\n'
+        f'session_id: "{session_id}"\n'
+        "tags:\n  - codex\n  - session\n"
+        "---\n\n"
+    )
+    return frontmatter + "\n".join(header_lines + sections)
 
 
 def get_text(content):
@@ -341,7 +437,8 @@ def write_state(path, state):
     )
 
 
-def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False, redact=False):
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None,
+           append=False, redact=False, fmt="md"):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -404,13 +501,25 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             entries_filtered, brief=brief, since=since, until=until, grep=grep,
             redact=redact,
         )
+        header = build_header(entries, session_id)
+        if fmt == "html" and out.exists():
+            print(
+                "ERROR: --append is not supported for HTML format; "
+                "re-export the full file instead.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if sections:
             body = "\n".join(sections)
-            if out.exists():
+            if fmt == "html":
+                text = render_html(header, sections)
+            elif out.exists():
                 existing = out.read_text(encoding="utf-8")
                 text = existing.rstrip("\n") + "\n\n" + body + "\n"
+            elif fmt == "obsidian":
+                text = render_obsidian(header, sections, session_id)
             else:
-                text = "\n".join(build_header(entries, session_id)) + "\n" + body + "\n"
+                text = "\n".join(header) + "\n" + body + "\n"
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding="utf-8")
             print(f"Incremental export appended {len(sections)} section(s) to: {out}")
@@ -422,6 +531,7 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             "session_id": session_id,
             "out_path": str(out),
             "brief": brief,
+            "format": fmt,
             "last_timestamp": max_ts,
             "last_ids": max_ids,
             "updated_at": datetime.now().astimezone().isoformat(),
@@ -431,7 +541,13 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
     sections = generate_sections(
         entries, brief=brief, since=since, until=until, grep=grep, redact=redact
     )
-    result = "\n".join(build_header(entries, session_id) + sections)
+    header = build_header(entries, session_id)
+    if fmt == "html":
+        result = render_html(header, sections)
+    elif fmt == "obsidian":
+        result = render_obsidian(header, sections, session_id)
+    else:
+        result = "\n".join(header + sections)
 
     if out_path:
         out = Path(out_path)
@@ -474,7 +590,7 @@ if __name__ == "__main__":
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--since", "--until", "--grep"):
+        if a in ("--since", "--until", "--grep", "--format"):
             if i + 1 >= len(argv):
                 print(f"ERROR: {a} requires a value", file=sys.stderr)
                 sys.exit(1)
@@ -507,5 +623,9 @@ if __name__ == "__main__":
     since = parse_dt(values["--since"]) if "--since" in values else None
     until = parse_dt(values["--until"]) if "--until" in values else None
     grep = values.get("--grep")
+    fmt = values.get("--format", "md").lower()
+    if fmt not in ("md", "html", "obsidian"):
+        print(f"ERROR: unsupported --format '{fmt}' (use md, html, or obsidian)", file=sys.stderr)
+        sys.exit(1)
     export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
-           append=append, redact=redact)
+           append=append, redact=redact, fmt=fmt)
