@@ -223,16 +223,20 @@ def render_html(header_lines, sections, title="Codex Session Export"):
         lines = section.split("\n", 1)
         heading = lines[0]
         rest = lines[1] if len(lines) > 1 else ""
-        if heading.startswith("## 👤 User"):
-            body.append('<h2 class="role user">👤 用户</h2>')
-        elif heading.startswith("## 🤖 Codex"):
-            body.append('<h2 class="role assistant">🤖 Codex</h2>')
-        elif heading.startswith("### 🔧 Tool Call"):
-            body.append("<h3>🔧 工具调用</h3>")
-        elif heading.startswith("### 📤 Tool Output"):
-            body.append("<h3>📤 工具输出</h3>")
+        level = heading.count("#")
+        tag = "h3" if level >= 3 else "h2"
+        if "👤 User" in heading:
+            body.append(f'<{tag} class="role user">👤 用户</{tag}>')
+        elif "🤖 Codex" in heading:
+            body.append(f'<{tag} class="role assistant">🤖 Codex</{tag}>')
+        elif "Tool Call" in heading:
+            body.append(f"<h3>🔧 工具调用</h3>")
+        elif "Tool Output" in heading:
+            body.append(f"<h3>📤 工具输出</h3>")
+        elif "📁 Session" in heading:
+            body.append(f'<{tag} class="session">📁 {html.escape(heading.split("📁", 1)[1].strip())}</{tag}>')
         else:
-            body.append(f"<h2>{html.escape(heading.lstrip('#').strip())}</h2>")
+            body.append(f"<{tag}>{html.escape(heading.lstrip('#').strip())}</{tag}>")
         body.append(md_fragment_to_html(rest))
 
     return (
@@ -434,7 +438,8 @@ def build_header(entries, session_id):
     return lines
 
 
-def generate_sections(entries, brief=False, since=None, until=None, grep=None, redact=False):
+def generate_sections(entries, brief=False, since=None, until=None, grep=None, redact=False,
+                      heading_level=2):
     """Render exportable entries to Markdown sections.
 
     - since/until: keep only entries inside the time window.
@@ -477,10 +482,10 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None, r
                 keep = (not grep_lower) or matched
                 in_turn = matched
                 if keep:
-                    sections.append(f"## 👤 User\n\n{text}\n")
+                    sections.append(f"{'#' * heading_level} 👤 User\n\n{text}\n")
             elif role == "assistant":
                 if (not grep_lower) or matched or in_turn:
-                    sections.append(f"## 🤖 Codex\n\n{text}\n")
+                    sections.append(f"{'#' * heading_level} 🤖 Codex\n\n{text}\n")
             # developer / system messages are intentionally skipped
 
         elif ptype == "function_call" and not brief:
@@ -488,13 +493,13 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None, r
                 text = format_tool_call(p)
                 if redact:
                     text = redact_text(text)
-                sections.append("### 🔧 Tool Call\n\n" + text + "\n")
+                sections.append(f"{'#' * (heading_level + 1)} 🔧 Tool Call\n\n" + text + "\n")
         elif ptype == "function_call_output" and not brief:
             if not grep_lower or in_turn:
                 text = format_tool_output(p)
                 if redact:
                     text = redact_text(text)
-                sections.append("### 📤 Tool Output\n\n" + text + "\n")
+                sections.append(f"{'#' * (heading_level + 1)} 📤 Tool Output\n\n" + text + "\n")
 
     return sections
 
@@ -662,6 +667,62 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
     else:
         print(result)
 
+
+def export_merged(session_ids, out_path=None, brief=False, since=None, until=None,
+                  grep=None, redact=False, fmt="md"):
+    """Export several sessions into a single document."""
+    blocks = []
+    for sid in session_ids:
+        paths = find_rollouts(sid)
+        if not paths:
+            print(
+                f"ERROR: session {sid} not found under {get_codex_home()} "
+                "(sessions/ or archived_sessions/)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        entries = load_entries(paths)
+        sections = generate_sections(
+            entries, brief=brief, since=since, until=until, grep=grep,
+            redact=redact, heading_level=3,
+        )
+        header = build_header(entries, sid)
+        meta = [
+            line for line in header
+            if line.strip() and not line.startswith("# ") and line.strip() != "---"
+        ]
+        blocks.append([f"## 📁 Session {sid}"] + meta + ["---"] + sections)
+
+    flat = [line for block in blocks for line in block]
+    overview = [
+        "# Codex Sessions Export（合并）",
+        f"- **Sessions:** {len(session_ids)}",
+        "",
+        "---\n",
+    ]
+    if fmt == "html":
+        result = render_html(overview, flat, title="Codex Sessions Export（合并）")
+    elif fmt == "obsidian":
+        frontmatter = (
+            "---\n"
+            'title: "Codex Sessions Export（合并）"\n'
+            "session_id: merged\n"
+            "tags:\n  - codex\n  - session\n  - merged\n"
+            "---\n\n"
+        )
+        result = frontmatter + "\n".join(overview + flat)
+    else:
+        result = "\n".join(overview + flat)
+
+    if out_path:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(result + "\n", encoding="utf-8")
+        print(f"Exported to: {out_path}")
+    else:
+        print(result)
+
+
 def list_sessions(limit=15):
     db = get_codex_home() / "state_5.sqlite"
     if not db.exists():
@@ -695,7 +756,7 @@ if __name__ == "__main__":
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--since", "--until", "--grep", "--format"):
+        if a in ("--since", "--until", "--grep", "--format", "--sessions"):
             if i + 1 >= len(argv):
                 print(f"ERROR: {a} requires a value", file=sys.stderr)
                 sys.exit(1)
@@ -733,5 +794,18 @@ if __name__ == "__main__":
     if fmt not in ("md", "html", "obsidian"):
         print(f"ERROR: unsupported --format '{fmt}' (use md, html, or obsidian)", file=sys.stderr)
         sys.exit(1)
+
+    if "--sessions" in values:
+        session_ids = [s.strip() for s in values["--sessions"].split(",") if s.strip()]
+        if len(session_ids) < 2:
+            print("ERROR: --sessions requires at least two session ids", file=sys.stderr)
+            sys.exit(1)
+        merged_out = positionals[0] if positionals else None
+        export_merged(
+            session_ids, merged_out, brief=brief, since=since, until=until,
+            grep=grep, redact=redact, fmt=fmt,
+        )
+        sys.exit(0)
+
     export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
            append=append, redact=redact, fmt=fmt, interactive=interactive)

@@ -18,6 +18,7 @@ import export as ex  # noqa: E402
 
 
 SESSION_ID = "019f-test-0000-0000-000000000001"
+SESSION_ID2 = "019f-test-0000-0000-000000000002"
 
 
 def meta(ts="2026-08-10T09:00:00.000Z"):
@@ -104,9 +105,9 @@ class ExportTestCase(unittest.TestCase):
             os.environ["CODEX_HOME"] = self._old_home
         self._tmp.cleanup()
 
-    def write_rollout(self, entries, name=None):
+    def write_rollout(self, entries, name=None, session_id=SESSION_ID):
         path = self.sessions_dir / (
-            name or f"rollout-2026-08-10T00-00-00-{SESSION_ID}.jsonl"
+            name or f"rollout-2026-08-10T00-00-00-{session_id}.jsonl"
         )
         with open(path, "w", encoding="utf-8") as f:
             for entry in entries:
@@ -382,6 +383,57 @@ class ExportTestCase(unittest.TestCase):
         text = out.read_text(encoding="utf-8")
         self.assertIn("如何发布文章？", text)
         self.assertNotIn("我来处理发布流程。", text)
+
+    def build_second_session(self):
+        return [
+            {
+                "timestamp": "2026-08-10T10:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "session_id": SESSION_ID2,
+                    "id": SESSION_ID2,
+                    "timestamp": "2026-08-10T10:00:00.000Z",
+                    "cwd": "/tmp/other",
+                    "originator": "Codex CLI",
+                    "model_provider": "gpt-5",
+                    "first_user_message": "第二会话",
+                },
+            },
+            msg("user", "第二个会话的问题", "2026-08-10T10:00:05.000Z", "o1"),
+            msg("assistant", "第二个会话的回答", "2026-08-10T10:00:06.000Z", "o2"),
+        ]
+
+    def test_merged_export_md(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged.md"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("## 📁 Session", text)
+        self.assertIn(SESSION_ID, text)
+        self.assertIn(SESSION_ID2, text)
+        self.assertIn("如何发布文章？", text)
+        self.assertIn("第二个会话的问题", text)
+        self.assertIn("**Sessions:** 2", text)
+
+    def test_merged_export_html(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged.html"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True, fmt="html")
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(SESSION_ID, text)
+        self.assertIn(SESSION_ID2, text)
+        self.assertIn('<h3 class="role user">', text)
+
+    def test_merged_export_grep(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged_grep.md"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True, grep="第二个")
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("第二个会话的问题", text)
+        self.assertNotIn("如何发布文章？", text)
 
 
 if __name__ == "__main__":
