@@ -5,11 +5,11 @@ Usage: python3 scripts/export.py --list
        python3 scripts/export.py <session-id> [output.md] [--brief]
 """
 
+import hashlib
 import json
-import sys
-import glob
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,15 +18,53 @@ def get_codex_home():
     """Return the Codex data root, honoring the $CODEX_HOME environment variable."""
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
-def find_rollout(session_id):
+def find_rollouts(session_id):
+    """Find every rollout file belonging to a session (sessions + archived)."""
     codex_home = get_codex_home()
-    pattern = str(codex_home / "sessions" / "**" / f"*{session_id}*.jsonl")
-    matches = glob.glob(pattern, recursive=True)
-    if not matches:
-        # also check archived
-        pattern2 = str(codex_home / "archived_sessions" / "**" / f"*{session_id}*.jsonl")
-        matches = glob.glob(pattern2, recursive=True)
-    return matches[0] if matches else None
+    roots = [codex_home / "sessions", codex_home / "archived_sessions"]
+    matches = []
+    for root in roots:
+        if root.is_dir():
+            matches.extend(root.glob(f"**/*{session_id}*.jsonl"))
+    # Newest file last: continuations usually live in newer rollout files.
+    return sorted(set(matches), key=lambda p: p.stat().st_mtime)
+
+
+def entry_key(entry):
+    """Stable identity for a rollout entry, used for cross-file dedup."""
+    etype = entry.get("type")
+    payload = entry.get("payload") or {}
+    if etype == "response_item" and payload.get("id"):
+        return ("response_item", payload["id"])
+    if etype == "session_meta":
+        return ("session_meta", payload.get("session_id") or payload.get("id") or "")
+    digest = hashlib.sha256(
+        json.dumps(entry, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return (etype or "", digest)
+
+
+def load_entries(paths):
+    """Read and merge rollout files: dedup by identity, sort by timestamp."""
+    entries = []
+    seen = set()
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # tolerate a truncated tail line
+                key = entry_key(obj)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append(obj)
+    entries.sort(key=lambda e: str(e.get("timestamp") or ""))
+    return entries
 
 def get_text(content):
     """Extract readable text from content list."""
@@ -67,17 +105,16 @@ def format_tool_output(payload):
     return f"```\n{out_fmt}\n```"
 
 def export(session_id, out_path=None, brief=False):
-    path = find_rollout(session_id)
-    if not path:
-        print(f"ERROR: session {session_id} not found in ~/.codex/sessions/", file=sys.stderr)
+    paths = find_rollouts(session_id)
+    if not paths:
+        print(
+            f"ERROR: session {session_id} not found under {get_codex_home()} "
+            "(sessions/ or archived_sessions/)",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    entries = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                entries.append(json.loads(line))
+    entries = load_entries(paths)
 
     # pull session meta
     meta = next((e for e in entries if e.get("type") == "session_meta"), {})
