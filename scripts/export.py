@@ -413,6 +413,48 @@ def format_tool_output(payload):
         out_fmt = out_fmt[:2000] + "\n... (truncated)"
     return f"```\n{out_fmt}\n```"
 
+def _fmt_duration(seconds):
+    if seconds is None:
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} 秒"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} 分 {sec} 秒"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} 小时 {minutes} 分"
+
+def compute_stats(entries):
+    """Count messages/tool calls and measure duration for the session."""
+    user = assistant = tools = 0
+    timestamps = []
+    for entry in entries:
+        if entry.get("type") != "response_item":
+            continue
+        payload = entry.get("payload") or {}
+        ptype = payload.get("type")
+        if ptype == "message":
+            if payload.get("role") == "user":
+                user += 1
+            elif payload.get("role") == "assistant":
+                assistant += 1
+        elif ptype == "function_call":
+            tools += 1
+        ts = parse_entry_ts(entry.get("timestamp"))
+        if ts is not None:
+            timestamps.append(ts)
+    duration = None
+    if len(timestamps) >= 2:
+        duration = (max(timestamps) - min(timestamps)).total_seconds()
+    return {
+        "user": user,
+        "assistant": assistant,
+        "tools": tools,
+        "duration": duration,
+        "duration_str": _fmt_duration(duration),
+    }
+
 def build_header(entries, session_id):
     meta = next((e for e in entries if e.get("type") == "session_meta"), {})
     meta_p = meta.get("payload", {})
@@ -439,6 +481,12 @@ def build_header(entries, session_id):
         lines.append(f"- **Workspace:** `{cwd}`")
     if model:
         lines.append(f"- **Model:** {model}")
+    stats = compute_stats(entries)
+    lines.append(f"- **Messages:** {stats['user']} 用户 / {stats['assistant']} 助手")
+    if stats["tools"]:
+        lines.append(f"- **Tool calls:** {stats['tools']}")
+    if stats["duration_str"]:
+        lines.append(f"- **Duration:** {stats['duration_str']}")
     lines.append("")
     lines.append("---\n")
     return lines

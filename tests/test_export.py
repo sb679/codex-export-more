@@ -446,6 +446,14 @@ class ExportTestCase(unittest.TestCase):
         text = out.read_text(encoding="utf-8")
         self.assertIn("如何发布文章？", text)
 
+    def test_header_contains_statistics(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "stats.md"
+        text = self.export_text(out, brief=True)
+        self.assertIn("- **Messages:** 2 用户 / 2 助手", text)
+        self.assertIn("- **Tool calls:** 1", text)
+        self.assertIn("- **Duration:**", text)
+
 
 if __name__ == "__main__":
     unittest.main()
