@@ -11,13 +11,20 @@ import glob
 import os
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
+
+
+def get_codex_home():
+    """Return the Codex data root, honoring the $CODEX_HOME environment variable."""
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
 def find_rollout(session_id):
-    pattern = os.path.expanduser(f"~/.codex/sessions/**/*{session_id}*.jsonl")
+    codex_home = get_codex_home()
+    pattern = str(codex_home / "sessions" / "**" / f"*{session_id}*.jsonl")
     matches = glob.glob(pattern, recursive=True)
     if not matches:
         # also check archived
-        pattern2 = os.path.expanduser(f"~/.codex/archived_sessions/**/*{session_id}*.jsonl")
+        pattern2 = str(codex_home / "archived_sessions" / "**" / f"*{session_id}*.jsonl")
         matches = glob.glob(pattern2, recursive=True)
     return matches[0] if matches else None
 
@@ -66,7 +73,7 @@ def export(session_id, out_path=None, brief=False):
         sys.exit(1)
 
     entries = []
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
@@ -135,18 +142,19 @@ def export(session_id, out_path=None, brief=False):
     result = "\n".join(lines)
 
     if out_path:
-        with open(out_path, "w") as f:
-            f.write(result)
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(result, encoding="utf-8")
         print(f"Exported to: {out_path}")
     else:
         print(result)
 
 def list_sessions(limit=15):
-    db = os.path.expanduser("~/.codex/state_5.sqlite")
-    if not os.path.exists(db):
-        print("No ~/.codex/state_5.sqlite found.")
+    db = get_codex_home() / "state_5.sqlite"
+    if not db.exists():
+        print(f"No {db} found.")
         return
-    con = sqlite3.connect(db)
+    con = sqlite3.connect(str(db))
     rows = con.execute(
         "SELECT id, title, source, created_at FROM threads ORDER BY created_at DESC LIMIT ?",
         (limit,)
