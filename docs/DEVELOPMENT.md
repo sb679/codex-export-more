@@ -13,6 +13,13 @@
 | R7 增量导出 | `--append` + `<输出>.state.json` 检查点，只追加新消息 | `feat: incremental export via --append with sidecar checkpoint` |
 | R8 回归测试 | `tests/test_export.py`（unittest，零依赖，9 个用例） | `test: regression suite for export, selective, incremental, dedup` |
 | R9 文档同步 | README / SKILL / 本文档 | docs 提交 |
+| R10 剥离系统噪音块 | `strip_injected_blocks()` 剔除 `<app-context>` 等注入块 | `feat: strip injected system blocks from message text` |
+| R11 敏感信息脱敏 | `--redact` 打码邮箱/token/绝对路径 | `feat: optional --redact to mask emails, tokens, and paths` |
+| R12/R13 HTML 与 Obsidian 导出 | `--format html|obsidian|md`，HTML 单文件带内嵌样式 | `feat: html and obsidian export formats via --format` |
+| R14 交互选择 | `--interactive` 序号/范围/关键词挑选消息 | `feat: interactive message picker via --interactive` |
+| R15 批量与合并 | `--sessions id1,id2,...` 多会话合成一份文档 | `feat: merge multiple sessions via --sessions` |
+| R16 自动增量 | `--watch [秒]` 定时轮询追加（Ctrl+C 停止） | `feat: --watch auto incremental polling mode` |
+| R17 文档同步 | README / SKILL / 本文档更新 | docs 提交 |
 
 ## 需求变更确认记录
 
@@ -20,13 +27,18 @@
 - **`--grep` 语义**：命中用户提问时，导出该提问及其后的完整一轮回答（含工具调用，除非 `--brief`）；命中助手回答时只导出该条。
 - **增量边界**：以检查点（最后一条消息时间戳 + ID 集合）为准。文件已有内容但无检查点时，首次 `--append` 默认视为“已是最新”并记录检查点；如需接续旧文件，用 `--append --since <上次导出时间>` 指定初始检查点。
 - **重复保护**：不做“内容级合并”，只追加不覆盖；手工增删的内容保留，不受追加影响。
+- **脱敏范围**：`--redact` 覆盖消息正文与工具调用/输出；路径保留首段与文件名，中间打码。
+- **格式**：`--format` 支持 md/html/obsidian；HTML 为独立单文件（内嵌样式），Obsidian 带 YAML frontmatter；`--append` 仅支持 md 与 obsidian。
+- **交互选择**：`--interactive` 以“所选即所得”为准，不再叠加时间窗/关键词过滤；不能与 `--append` 组合。
+- **合并**：`--sessions` 至少两个会话，按会话分块（`## 📁 Session`），消息标题自动降级到三级标题。
+- **自动增量**：`--watch` 本质是循环执行 `--append`，间隔默认 30 秒（可传秒数），Ctrl+C 停止。
 
 ## 开发流程
 
 1. 从 `main` 创建功能分支（如 `feat/export-enhancements`）
 2. 按需求拆分为小步提交，每条提交可独立回滚
 3. 每步修改后运行静态检查：`python -m compileall -q scripts tests`
-4. 回归测试：`python -m unittest discover -s tests -v`
+4. 回归测试：`python -m unittest discover -s tests -v`（当前 23 个用例）
 5. 文档同步：README、SKILL、本文档随代码更新
 6. 本地全部完成后再推送分支，合并回 `main`
 
@@ -49,6 +61,6 @@ python -m compileall -q scripts tests
 
 ## 分支与合并记录
 
-- 分支：`feat/export-enhancements`
+- 分支：`feat/export-enhancements`（v1）、`feat/export-v2`（v2）
 - 基线：`4e74bd8`（fork 原版）
 - 合并方式：合并完成后保留功能分支，便于审计与回溯

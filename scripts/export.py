@@ -8,6 +8,7 @@ Usage: python3 scripts/export.py --list
 
 Options:
   -b, --brief           Only user + assistant messages (no tool calls/outputs).
+  -r, --redact          Mask emails, tokens, and absolute paths for safe sharing.
   --since <datetime>    Only include entries at/after this time (ISO 8601 or YYYY-MM-DD).
   --until <datetime>    Only include entries at/before this time.
   --grep <text>         Only include messages whose text contains <text> (case-insensitive);
@@ -15,6 +16,10 @@ Options:
   -a, --append          Incremental export: append only messages newer than the last
                         export. Progress is tracked in "<output>.state.json", so manual
                         edits to the Markdown file are preserved.
+  --format <fmt>        Output format: md (default), html, or obsidian.
+  --sessions <ids>      Merge several sessions into one document (comma-separated ids).
+  -i, --interactive     Interactive picker: choose exact messages to export.
+  --watch [seconds]     Auto-incremental: poll the session and append new messages.
   -l, --list            List recent sessions.
 
 Environment:
@@ -23,10 +28,13 @@ Environment:
 """
 
 import hashlib
+import html
 import json
 import os
+import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -103,6 +111,270 @@ def parse_entry_ts(value):
     except Exception:
         return None
 
+
+_INJECTED_TAGS = (
+    "app-context",
+    "in-app-browser-context",
+    "environment_context",
+    "permissions instructions",
+    "user_instructions",
+    "system-reminder",
+)
+
+_INJECTED_BLOCK_RE = re.compile(
+    r"<(?P<tag>" + "|".join(map(re.escape, _INJECTED_TAGS)) + r")[^>]*>.*?</(?P=tag)>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_UNCLOSED_PREFIXES = (
+    "<permissions instructions>",
+    "<environment_context>",
+    "<app-context>",
+    "<in-app-browser-context",
+    "# AGENTS.md instructions",
+)
+
+
+def strip_injected_blocks(text):
+    """Remove injected system blocks (e.g. <app-context>...</app-context>)."""
+    return _INJECTED_BLOCK_RE.sub("", text)
+
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_TOKEN_ASSIGN_RE = re.compile(
+    r"(?i)\b(access_token|api[_-]?key|token|secret|password|authorization)\b"
+    r"[=:]\s*[A-Za-z0-9._\-]{6,}"
+)
+_SK_TOKEN_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}\b")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}")
+_HEX_RUN_RE = re.compile(r"\b[0-9a-f]{32,}\b")
+_BASE64_RUN_RE = re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b")
+_WINDOWS_PATH_RE = re.compile(r"(?i)([A-Za-z]:\\)([^\s<>\"']+)")
+_UNIX_PATH_RE = re.compile(r"(?<![A-Za-z0-9])((?:/|~/)(?:[^\s<>\"']+/)+[^\s<>\"']+)")
+
+
+def _mask_windows_path(m):
+    drive, rest = m.group(1), m.group(2)
+    parts = [p for p in rest.split("\\") if p]
+    tail = parts[-1] if len(parts) > 1 else "***"
+    return f"{drive}***\\{tail}"
+
+
+def _mask_unix_path(m):
+    path = m.group(1)
+    prefix = "~/" if path.startswith("~/") else "/"
+    parts = [p for p in path[len(prefix):].split("/") if p]
+    tail = parts[-1] if len(parts) > 1 else "***"
+    return f"{prefix}***/{tail}"
+
+
+def redact_text(text):
+    """Mask emails, tokens, and absolute paths for safe sharing."""
+    text = _TOKEN_ASSIGN_RE.sub(lambda m: m.group(1) + "=***", text)
+    text = _SK_TOKEN_RE.sub("sk-***", text)
+    text = _BEARER_RE.sub("Bearer ***", text)
+    text = _HEX_RUN_RE.sub("***", text)
+    text = _BASE64_RUN_RE.sub("***", text)
+    text = _EMAIL_RE.sub("***@***", text)
+    text = _WINDOWS_PATH_RE.sub(_mask_windows_path, text)
+    text = _UNIX_PATH_RE.sub(_mask_unix_path, text)
+    return text
+
+
+def md_fragment_to_html(fragment):
+    """Convert the small Markdown subset we emit into HTML."""
+    parts = re.split(r"(```[^\n]*\n.*?```)", fragment, flags=re.DOTALL)
+    out = []
+    for part in parts:
+        if part.startswith("```"):
+            lines = part.strip().splitlines()
+            lang = lines[0][3:].strip() if lines else ""
+            code = "\n".join(lines[1:-1])
+            cls = f' class="language-{html.escape(lang)}"' if lang else ""
+            out.append(f"<pre><code{cls}>{html.escape(code)}</code></pre>")
+        else:
+            for para in part.split("\n\n"):
+                para = para.strip()
+                if not para:
+                    continue
+                escaped = html.escape(para).replace("\n", "<br>")
+                escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+                out.append(f"<p>{escaped}</p>")
+    return "\n".join(out)
+
+
+def render_html(header_lines, sections, title="Codex Session Export"):
+    """Render header + sections into a standalone HTML document."""
+    body = []
+    for line in header_lines:
+        line = line.rstrip()
+        if not line or line == "---":
+            continue
+        if line.startswith("# "):
+            body.append(f"<h1>{html.escape(line[2:])}</h1>")
+        elif line.startswith("- **"):
+            m = re.match(r"- \*\*(.+?)\*\*: (.*)", line)
+            if m:
+                body.append(f"<li><b>{html.escape(m.group(1))}:</b> {md_fragment_to_html(m.group(2))}</li>")
+            else:
+                body.append(f"<li>{md_fragment_to_html(line[2:])}</li>")
+        else:
+            body.append(md_fragment_to_html(line))
+    if body:
+        body.insert(0, '<ul class="meta">')
+        body.insert(0, "<h2>会话信息</h2>")
+        body.append("</ul>")
+    for section in sections:
+        section = section.rstrip("\n")
+        lines = section.split("\n", 1)
+        heading = lines[0]
+        rest = lines[1] if len(lines) > 1 else ""
+        level = heading.count("#")
+        tag = "h3" if level >= 3 else "h2"
+        if "👤 User" in heading:
+            body.append(f'<{tag} class="role user">👤 用户</{tag}>')
+        elif "🤖 Codex" in heading:
+            body.append(f'<{tag} class="role assistant">🤖 Codex</{tag}>')
+        elif "Tool Call" in heading:
+            body.append(f"<h3>🔧 工具调用</h3>")
+        elif "Tool Output" in heading:
+            body.append(f"<h3>📤 工具输出</h3>")
+        elif "📁 Session" in heading:
+            body.append(f'<{tag} class="session">📁 {html.escape(heading.split("📁", 1)[1].strip())}</{tag}>')
+        else:
+            body.append(f"<{tag}>{html.escape(heading.lstrip('#').strip())}</{tag}>")
+        body.append(md_fragment_to_html(rest))
+
+    return (
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        f"<title>{html.escape(title)}</title>\n"
+        "<style>\n"
+        "body{font-family:system-ui,'Microsoft YaHei',sans-serif;max-width:860px;"
+        "margin:0 auto;padding:24px;line-height:1.7;color:#1f2937;background:#fff;}\n"
+        "h1{font-size:24px;border-bottom:2px solid #e2e8f0;padding-bottom:8px;}\n"
+        "h2.role{font-size:15px;padding:6px 10px;border-radius:6px;margin-top:24px;}\n"
+        "h2.user{background:#eff6ff;color:#1d4ed8;}\n"
+        "h2.assistant{background:#f0fdf4;color:#15803d;}\n"
+        "h3{font-size:14px;color:#64748b;margin-top:16px;}\n"
+        "pre{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;"
+        "padding:12px;overflow-x:auto;}\n"
+        "code{font-family:ui-monospace,Consolas,monospace;font-size:13px;}\n"
+        "p{white-space:pre-wrap;margin:8px 0;}\n"
+        ".meta{list-style:none;padding:0;color:#475569;font-size:14px;}\n"
+        "</style>\n</head>\n<body>\n"
+        + "\n".join(body)
+        + "\n</body>\n</html>\n"
+    )
+
+
+def render_obsidian(header_lines, sections, session_id):
+    """Render header + sections with Obsidian YAML frontmatter."""
+    frontmatter = (
+        "---\n"
+        f'title: "Codex Session {session_id}"\n'
+        f'session_id: "{session_id}"\n'
+        "tags:\n  - codex\n  - session\n"
+        "---\n\n"
+    )
+    return frontmatter + "\n".join(header_lines + sections)
+
+
+def entry_preview(entry, index):
+    """Human-readable one-line preview for the interactive picker."""
+    p = entry.get("payload") or {}
+    ptype = p.get("type")
+    role = p.get("role")
+    ts = str(entry.get("timestamp") or "")[11:19]
+    if ptype == "message":
+        label = "👤" if role == "user" else "🤖"
+        text = get_text(p.get("content")).replace("\n", " ")
+        preview = text[:60]
+    elif ptype == "function_call":
+        label = "🔧"
+        preview = p.get("name", "tool")
+    else:
+        label = "📤"
+        preview = str(p.get("output") or "")[:60].replace("\n", " ")
+    return f"[{index:>3}] {label} {ts} {preview}"
+
+
+def entry_search_text(entry):
+    p = entry.get("payload") or {}
+    ptype = p.get("type")
+    if ptype == "message":
+        return get_text(p.get("content"))
+    if ptype == "function_call":
+        return p.get("name", "") + " " + p.get("arguments", "")
+    return str(p.get("output") or "")
+
+
+def interactive_select(entries, input_fn=input, print_fn=print):
+    """Lightweight interactive picker: choose messages to export."""
+    selectable = [
+        e for e in entries
+        if e.get("type") == "response_item"
+        and (e.get("payload") or {}).get("type")
+        in ("message", "function_call", "function_call_output")
+    ]
+    if not selectable:
+        print_fn("没有可选择的导出消息。")
+        return []
+
+    selected = set()
+    view = list(range(len(selectable)))
+
+    def toggle(i):
+        if i in selected:
+            selected.discard(i)
+        else:
+            selected.add(i)
+
+    while True:
+        print_fn("\n=== 可导出消息 ===")
+        for i in view:
+            marker = "✓" if i in selected else " "
+            print_fn(f"{marker} {entry_preview(selectable[i], i + 1)}")
+        print_fn(
+            "命令: 序号/范围(1,3,5-8)切换 | a全选 | /词过滤 | *重置过滤 | d完成"
+        )
+        raw = input_fn("> ").strip()
+        if raw in ("d", "D", ""):
+            break
+        if raw.lower() == "a":
+            selected = set(view)
+        elif raw == "*":
+            view = list(range(len(selectable)))
+        elif raw.startswith("/"):
+            kw = raw[1:].lower()
+            view = [
+                i for i in range(len(selectable))
+                if kw in entry_search_text(selectable[i]).lower()
+            ]
+        else:
+            for token in re.split(r"[,\s]+", raw):
+                if not token:
+                    continue
+                if "-" in token:
+                    try:
+                        lo_s, hi_s = token.split("-", 1)
+                        lo, hi = int(lo_s), int(hi_s)
+                        for x in range(lo, hi + 1):
+                            if 1 <= x <= len(selectable):
+                                toggle(x - 1)
+                    except ValueError:
+                        pass
+                else:
+                    try:
+                        x = int(token)
+                        if 1 <= x <= len(selectable):
+                            toggle(x - 1)
+                    except ValueError:
+                        pass
+
+    return [selectable[i] for i in sorted(selected)]
+
+
 def get_text(content):
     """Extract readable text from content list."""
     if not isinstance(content, list):
@@ -111,11 +383,11 @@ def get_text(content):
     for c in content:
         t = c.get("type", "")
         if t in ("input_text", "output_text", "text"):
-            text = c.get("text", "").strip()
-            # skip system-injected blocks (permissions, AGENTS.md instructions)
-            if (text.startswith("<permissions instructions>")
-                    or text.startswith("# AGENTS.md instructions")
-                    or text.startswith("<environment_context>")):
+            text = strip_injected_blocks(c.get("text", "")).strip()
+            if not text:
+                continue
+            # drop messages that are entirely an unclosed injected block
+            if text.startswith(_UNCLOSED_PREFIXES):
                 continue
             if text:
                 parts.append(text)
@@ -172,7 +444,8 @@ def build_header(entries, session_id):
     return lines
 
 
-def generate_sections(entries, brief=False, since=None, until=None, grep=None):
+def generate_sections(entries, brief=False, since=None, until=None, grep=None, redact=False,
+                      heading_level=2):
     """Render exportable entries to Markdown sections.
 
     - since/until: keep only entries inside the time window.
@@ -208,23 +481,31 @@ def generate_sections(entries, brief=False, since=None, until=None, grep=None):
             text = get_text(p.get("content"))
             if not text:
                 continue
+            if redact:
+                text = redact_text(text)
             matched = bool(grep_lower and grep_lower in text.lower())
             if role == "user":
                 keep = (not grep_lower) or matched
                 in_turn = matched
                 if keep:
-                    sections.append(f"## 👤 User\n\n{text}\n")
+                    sections.append(f"{'#' * heading_level} 👤 User\n\n{text}\n")
             elif role == "assistant":
                 if (not grep_lower) or matched or in_turn:
-                    sections.append(f"## 🤖 Codex\n\n{text}\n")
+                    sections.append(f"{'#' * heading_level} 🤖 Codex\n\n{text}\n")
             # developer / system messages are intentionally skipped
 
         elif ptype == "function_call" and not brief:
             if not grep_lower or in_turn:
-                sections.append("### 🔧 Tool Call\n\n" + format_tool_call(p) + "\n")
+                text = format_tool_call(p)
+                if redact:
+                    text = redact_text(text)
+                sections.append(f"{'#' * (heading_level + 1)} 🔧 Tool Call\n\n" + text + "\n")
         elif ptype == "function_call_output" and not brief:
             if not grep_lower or in_turn:
-                sections.append("### 📤 Tool Output\n\n" + format_tool_output(p) + "\n")
+                text = format_tool_output(p)
+                if redact:
+                    text = redact_text(text)
+                sections.append(f"{'#' * (heading_level + 1)} 📤 Tool Output\n\n" + text + "\n")
 
     return sections
 
@@ -262,7 +543,8 @@ def write_state(path, state):
     )
 
 
-def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False):
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None,
+           append=False, redact=False, fmt="md", interactive=False, input_fn=None):
     paths = find_rollouts(session_id)
     if not paths:
         print(
@@ -273,6 +555,16 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         sys.exit(1)
 
     entries = load_entries(paths)
+
+    if interactive:
+        if append:
+            print("ERROR: --interactive cannot be combined with --append", file=sys.stderr)
+            sys.exit(1)
+        entries = interactive_select(
+            entries, input_fn=input_fn or input, print_fn=print
+        )
+        # selection is explicit: disable automatic filters for the chosen entries
+        brief, since, until, grep = False, None, None, None
 
     if append:
         if not out_path:
@@ -322,15 +614,28 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             entries_filtered = entries
 
         sections = generate_sections(
-            entries_filtered, brief=brief, since=since, until=until, grep=grep
+            entries_filtered, brief=brief, since=since, until=until, grep=grep,
+            redact=redact,
         )
+        header = build_header(entries, session_id)
+        if fmt == "html" and out.exists():
+            print(
+                "ERROR: --append is not supported for HTML format; "
+                "re-export the full file instead.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if sections:
             body = "\n".join(sections)
-            if out.exists():
+            if fmt == "html":
+                text = render_html(header, sections)
+            elif out.exists():
                 existing = out.read_text(encoding="utf-8")
                 text = existing.rstrip("\n") + "\n\n" + body + "\n"
+            elif fmt == "obsidian":
+                text = render_obsidian(header, sections, session_id)
             else:
-                text = "\n".join(build_header(entries, session_id)) + "\n" + body + "\n"
+                text = "\n".join(header) + "\n" + body + "\n"
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding="utf-8")
             print(f"Incremental export appended {len(sections)} section(s) to: {out}")
@@ -342,6 +647,7 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             "session_id": session_id,
             "out_path": str(out),
             "brief": brief,
+            "format": fmt,
             "last_timestamp": max_ts,
             "last_ids": max_ids,
             "updated_at": datetime.now().astimezone().isoformat(),
@@ -349,9 +655,15 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         return
 
     sections = generate_sections(
-        entries, brief=brief, since=since, until=until, grep=grep
+        entries, brief=brief, since=since, until=until, grep=grep, redact=redact
     )
-    result = "\n".join(build_header(entries, session_id) + sections)
+    header = build_header(entries, session_id)
+    if fmt == "html":
+        result = render_html(header, sections)
+    elif fmt == "obsidian":
+        result = render_obsidian(header, sections, session_id)
+    else:
+        result = "\n".join(header + sections)
 
     if out_path:
         out = Path(out_path)
@@ -360,6 +672,82 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         print(f"Exported to: {out_path}")
     else:
         print(result)
+
+
+def export_merged(session_ids, out_path=None, brief=False, since=None, until=None,
+                  grep=None, redact=False, fmt="md"):
+    """Export several sessions into a single document."""
+    blocks = []
+    for sid in session_ids:
+        paths = find_rollouts(sid)
+        if not paths:
+            print(
+                f"ERROR: session {sid} not found under {get_codex_home()} "
+                "(sessions/ or archived_sessions/)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        entries = load_entries(paths)
+        sections = generate_sections(
+            entries, brief=brief, since=since, until=until, grep=grep,
+            redact=redact, heading_level=3,
+        )
+        header = build_header(entries, sid)
+        meta = [
+            line for line in header
+            if line.strip() and not line.startswith("# ") and line.strip() != "---"
+        ]
+        blocks.append([f"## 📁 Session {sid}"] + meta + ["---"] + sections)
+
+    flat = [line for block in blocks for line in block]
+    overview = [
+        "# Codex Sessions Export（合并）",
+        f"- **Sessions:** {len(session_ids)}",
+        "",
+        "---\n",
+    ]
+    if fmt == "html":
+        result = render_html(overview, flat, title="Codex Sessions Export（合并）")
+    elif fmt == "obsidian":
+        frontmatter = (
+            "---\n"
+            'title: "Codex Sessions Export（合并）"\n'
+            "session_id: merged\n"
+            "tags:\n  - codex\n  - session\n  - merged\n"
+            "---\n\n"
+        )
+        result = frontmatter + "\n".join(overview + flat)
+    else:
+        result = "\n".join(overview + flat)
+
+    if out_path:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(result + "\n", encoding="utf-8")
+        print(f"Exported to: {out_path}")
+    else:
+        print(result)
+
+
+def watch_loop(session_id, out_path, interval=30, brief=False, since=None, until=None,
+               grep=None, redact=False, fmt="md", sleep_fn=time.sleep):
+    """Poll the session periodically and append new messages (Ctrl+C to stop)."""
+    print(f"Watch mode: polling session {session_id} every {interval}s (Ctrl+C 停止)")
+    while True:
+        try:
+            export(
+                session_id, out_path, brief=brief, since=since, until=until,
+                grep=grep, append=True, redact=redact, fmt=fmt,
+            )
+        except KeyboardInterrupt:
+            print("\nWatch mode stopped.")
+            break
+        try:
+            sleep_fn(interval)
+        except KeyboardInterrupt:
+            print("\nWatch mode stopped.")
+            break
+
 
 def list_sessions(limit=15):
     db = get_codex_home() / "state_5.sqlite"
@@ -394,12 +782,19 @@ if __name__ == "__main__":
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--since", "--until", "--grep"):
+        if a in ("--since", "--until", "--grep", "--format", "--sessions"):
             if i + 1 >= len(argv):
                 print(f"ERROR: {a} requires a value", file=sys.stderr)
                 sys.exit(1)
             values[a] = argv[i + 1]
             i += 2
+        elif a == "--watch":
+            flags.append(a)
+            if i + 1 < len(argv) and argv[i + 1].isdigit():
+                values["--watch"] = int(argv[i + 1])
+                i += 2
+            else:
+                i += 1
         elif a.startswith("-"):
             flags.append(a)
             i += 1
@@ -409,6 +804,8 @@ if __name__ == "__main__":
 
     brief = "--brief" in flags or "-b" in flags
     append = "--append" in flags or "-a" in flags
+    redact = "--redact" in flags or "-r" in flags
+    interactive = "--interactive" in flags or "-i" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
@@ -418,7 +815,7 @@ if __name__ == "__main__":
         print("Usage:")
         print("  python3 scripts/export.py --list")
         print("  python3 scripts/export.py <session-id> [output.md] [options]")
-        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>, --append")
+        print("Options: --brief, --redact, --since <datetime>, --until <datetime>, --grep <text>, --append")
         sys.exit(1)
 
     session_id = positionals[0]
@@ -426,4 +823,34 @@ if __name__ == "__main__":
     since = parse_dt(values["--since"]) if "--since" in values else None
     until = parse_dt(values["--until"]) if "--until" in values else None
     grep = values.get("--grep")
-    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep, append=append)
+    fmt = values.get("--format", "md").lower()
+    if fmt not in ("md", "html", "obsidian"):
+        print(f"ERROR: unsupported --format '{fmt}' (use md, html, or obsidian)", file=sys.stderr)
+        sys.exit(1)
+
+    if "--sessions" in values:
+        session_ids = [s.strip() for s in values["--sessions"].split(",") if s.strip()]
+        if len(session_ids) < 2:
+            print("ERROR: --sessions requires at least two session ids", file=sys.stderr)
+            sys.exit(1)
+        merged_out = positionals[0] if positionals else None
+        export_merged(
+            session_ids, merged_out, brief=brief, since=since, until=until,
+            grep=grep, redact=redact, fmt=fmt,
+        )
+        sys.exit(0)
+
+    if "--watch" in flags:
+        if not out_path:
+            print("ERROR: --watch requires an output file path", file=sys.stderr)
+            sys.exit(1)
+        watch_loop(
+            session_id, out_path,
+            interval=values.get("--watch", 30),
+            brief=brief, since=since, until=until, grep=grep,
+            redact=redact, fmt=fmt,
+        )
+        sys.exit(0)
+
+    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
+           append=append, redact=redact, fmt=fmt, interactive=interactive)

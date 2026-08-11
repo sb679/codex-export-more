@@ -18,6 +18,7 @@ import export as ex  # noqa: E402
 
 
 SESSION_ID = "019f-test-0000-0000-000000000001"
+SESSION_ID2 = "019f-test-0000-0000-000000000002"
 
 
 def meta(ts="2026-08-10T09:00:00.000Z"):
@@ -104,9 +105,9 @@ class ExportTestCase(unittest.TestCase):
             os.environ["CODEX_HOME"] = self._old_home
         self._tmp.cleanup()
 
-    def write_rollout(self, entries, name=None):
+    def write_rollout(self, entries, name=None, session_id=SESSION_ID):
         path = self.sessions_dir / (
-            name or f"rollout-2026-08-10T00-00-00-{SESSION_ID}.jsonl"
+            name or f"rollout-2026-08-10T00-00-00-{session_id}.jsonl"
         )
         with open(path, "w", encoding="utf-8") as f:
             for entry in entries:
@@ -230,6 +231,219 @@ class ExportTestCase(unittest.TestCase):
         path.replace(target)
         out = Path(self._tmp.name) / "archived.md"
         text = self.export_text(out, brief=True)
+        self.assertIn("如何发布文章？", text)
+
+    def test_injected_blocks_are_stripped(self):
+        noisy = [
+            meta(),
+            msg(
+                "user",
+                '<app-context>\n# Codex desktop context\n- some injected text\n</app-context>\n\n'
+                '<in-app-browser-context source="ambient-ui-state">\nambient junk\n</in-app-browser-context>\n\n'
+                "真实提问：如何保存对话？",
+                "2026-08-10T09:12:40.234Z",
+                "n1",
+            ),
+            msg("assistant", "用导出工具即可。", "2026-08-10T09:12:42.362Z", "n2"),
+            msg(
+                "user",
+                "<environment_context>\n一些环境噪音\n</environment_context>",
+                "2026-08-10T09:12:45.000Z",
+                "n3",
+            ),
+        ]
+        self.write_rollout(noisy)
+        out = Path(self._tmp.name) / "noise.md"
+        text = self.export_text(out, brief=True)
+        self.assertIn("真实提问：如何保存对话？", text)
+        self.assertNotIn("Codex desktop context", text)
+        self.assertNotIn("ambient junk", text)
+        self.assertNotIn("环境噪音", text)
+        self.assertIn("用导出工具即可。", text)
+        # the message that was only an injected block must not appear as blank section
+        self.assertNotIn("## 👤 User\n\n##", text)
+
+    def test_redact_masks_sensitive_content(self):
+        sensitive = [
+            meta(),
+            msg(
+                "user",
+                "邮箱 user@example.com token sk-abc123456789 "
+                "路径 D:\\Users\\EDY\\secret\\file.py 和 /home/edy/secret/file.py",
+                "2026-08-10T09:12:40.234Z",
+                "r1",
+            ),
+            msg("assistant", "你的 token 是 sk-xyz987654321，别外发。", "2026-08-10T09:12:42.362Z", "r2"),
+        ]
+        self.write_rollout(sensitive)
+
+        plain = self.export_text(Path(self._tmp.name) / "plain.md", brief=True)
+        self.assertIn("user@example.com", plain)
+        self.assertIn("sk-abc123456789", plain)
+        self.assertIn("D:\\Users\\EDY\\secret\\file.py", plain)
+
+        redacted = self.export_text(Path(self._tmp.name) / "redacted.md", brief=True, redact=True)
+        self.assertNotIn("user@example.com", redacted)
+        self.assertNotIn("sk-abc123456789", redacted)
+        self.assertNotIn("sk-xyz987654321", redacted)
+        self.assertNotIn("Users\\EDY", redacted)
+        self.assertNotIn("/home/edy/", redacted)
+        self.assertIn("D:\\***\\file.py", redacted)
+        self.assertIn("/***/file.py", redacted)
+
+    def test_html_format(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.html"
+        text = self.export_text(out, brief=True, fmt="html")
+        self.assertTrue(text.startswith("<!doctype html>"))
+        self.assertIn('<h2 class="role user">', text)
+        self.assertIn('<h2 class="role assistant">', text)
+        self.assertIn(SESSION_ID, text)
+        self.assertIn("如何发布文章？", text)
+
+    def test_html_escapes_content(self):
+        evil = [
+            meta(),
+            msg("user", "<script>alert(1)</script> 提问 & 回答", "2026-08-10T09:12:40.234Z", "h1"),
+            msg("assistant", "安全导出。", "2026-08-10T09:12:42.362Z", "h2"),
+        ]
+        self.write_rollout(evil)
+        out = Path(self._tmp.name) / "evil.html"
+        text = self.export_text(out, brief=True, fmt="html")
+        self.assertNotIn("<script>alert(1)</script>", text)
+        self.assertIn("&lt;script&gt;", text)
+
+    def test_obsidian_format(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.md"
+        text = self.export_text(out, brief=True, fmt="obsidian")
+        self.assertTrue(text.startswith("---\n"))
+        self.assertIn(f'session_id: "{SESSION_ID}"', text)
+        self.assertIn("- codex", text)
+        self.assertIn("如何发布文章？", text)
+
+    def test_obsidian_append_keeps_frontmatter_once(self):
+        self.write_rollout(BASE_ENTRIES[:2])
+        out = Path(self._tmp.name) / "obs.md"
+        first = self.export_text(out, brief=True, fmt="obsidian", append=True)
+        self.assertTrue(first.startswith("---\n"))
+        self.assertEqual(first.count("session_id:"), 1)
+        self.write_rollout(BASE_ENTRIES)
+        second = self.export_text(out, brief=True, fmt="obsidian", append=True)
+        self.assertEqual(second.count("session_id:"), 1)
+        self.assertIn("再讲一下编码问题", second)
+
+    def test_html_append_rejected(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "session.html"
+        self.export_text(out, brief=True, fmt="html")
+        with self.assertRaises(SystemExit):
+            self.export_text(out, brief=True, fmt="html", append=True)
+
+    def test_interactive_select_picks_entries(self):
+        self.write_rollout(BASE_ENTRIES)
+        entries = ex.load_entries(ex.find_rollouts(SESSION_ID))
+        answers = iter(["1", "3", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        payloads = [(e.get("payload") or {}).get("type") for e in selected]
+        texts = [
+            ex.get_text((e.get("payload") or {}).get("content"))
+            for e in selected
+            if (e.get("payload") or {}).get("type") == "message"
+        ]
+        self.assertIn("如何发布文章？", texts)
+        self.assertIn("function_call", payloads)
+        self.assertNotIn("再讲一下编码问题", texts)
+
+    def test_interactive_select_toggle_and_all(self):
+        self.write_rollout(BASE_ENTRIES)
+        entries = ex.load_entries(ex.find_rollouts(SESSION_ID))
+        answers = iter(["1", "1", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        self.assertEqual(selected, [])
+
+        answers = iter(["a", "d"])
+        selected = ex.interactive_select(
+            entries, input_fn=lambda prompt: next(answers)
+        )
+        self.assertGreaterEqual(len(selected), 6)
+
+    def test_interactive_export_end_to_end(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "picked.md"
+        answers = iter(["1", "d"])
+        ex.export(
+            SESSION_ID, str(out), interactive=True,
+            input_fn=lambda prompt: next(answers),
+        )
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("如何发布文章？", text)
+        self.assertNotIn("我来处理发布流程。", text)
+
+    def build_second_session(self):
+        return [
+            {
+                "timestamp": "2026-08-10T10:00:00.000Z",
+                "type": "session_meta",
+                "payload": {
+                    "session_id": SESSION_ID2,
+                    "id": SESSION_ID2,
+                    "timestamp": "2026-08-10T10:00:00.000Z",
+                    "cwd": "/tmp/other",
+                    "originator": "Codex CLI",
+                    "model_provider": "gpt-5",
+                    "first_user_message": "第二会话",
+                },
+            },
+            msg("user", "第二个会话的问题", "2026-08-10T10:00:05.000Z", "o1"),
+            msg("assistant", "第二个会话的回答", "2026-08-10T10:00:06.000Z", "o2"),
+        ]
+
+    def test_merged_export_md(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged.md"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True)
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("## 📁 Session", text)
+        self.assertIn(SESSION_ID, text)
+        self.assertIn(SESSION_ID2, text)
+        self.assertIn("如何发布文章？", text)
+        self.assertIn("第二个会话的问题", text)
+        self.assertIn("**Sessions:** 2", text)
+
+    def test_merged_export_html(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged.html"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True, fmt="html")
+        text = out.read_text(encoding="utf-8")
+        self.assertIn(SESSION_ID, text)
+        self.assertIn(SESSION_ID2, text)
+        self.assertIn('<h3 class="role user">', text)
+
+    def test_merged_export_grep(self):
+        self.write_rollout(BASE_ENTRIES)
+        self.write_rollout(self.build_second_session(), session_id=SESSION_ID2)
+        out = Path(self._tmp.name) / "merged_grep.md"
+        ex.export_merged([SESSION_ID, SESSION_ID2], str(out), brief=True, grep="第二个")
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("第二个会话的问题", text)
+        self.assertNotIn("如何发布文章？", text)
+
+    def test_watch_loop_runs_once_then_stops(self):
+        self.write_rollout(BASE_ENTRIES[:2])
+        out = Path(self._tmp.name) / "watch.md"
+
+        def boom(seconds):
+            raise KeyboardInterrupt
+
+        ex.watch_loop(SESSION_ID, str(out), interval=1, brief=True, sleep_fn=boom)
+        text = out.read_text(encoding="utf-8")
         self.assertIn("如何发布文章？", text)
 
 
