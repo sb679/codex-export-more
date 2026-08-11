@@ -1,3 +1,6 @@
 __pycache__/
 *.py[cod]
 *.state.json
+dist/
+build/
+*.egg-info/

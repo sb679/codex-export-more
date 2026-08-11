@@ -2,6 +2,8 @@
 
 Export Codex（CLI / Desktop）会话为干净的 Markdown 对话稿。
 
+[![CI](https://github.com/sb679/codex-export-more/actions/workflows/ci.yml/badge.svg)](https://github.com/sb679/codex-export-more/actions/workflows/ci.yml)
+
 基于 [codex-export](https://github.com/jinghan23/codex-export) 二次开发，在保留原功能的基础上补齐了增量导出、选择性导出、跨平台编码等能力。
 
 ## 特性
@@ -21,6 +23,28 @@ Export Codex（CLI / Desktop）会话为干净的 Markdown 对话稿。
 - 自动剥离注入的系统噪音块（`<app-context>`、`<in-app-browser-context>`、`<environment_context>` 等）
 - 显式 UTF-8 读写，Windows 中文环境无需 `PYTHONUTF8=1`
 - 输出目录自动创建；归档会话（archived_sessions）自动回退查找
+- 导出头部自动附带统计：消息数、工具调用数、会话时长
+- `--append` 基于字节偏移只读取新增尾部，大会话增量导出秒级完成
+- CI 在 Windows / Linux / macOS 三平台自动跑测试（见上方徽章）
+
+## 安装
+
+```bash
+# Python（PyPI）
+pip install codex-export-more
+codex-export-more --list
+
+# Node（npm，自动调用本机 Python）
+npx codex-export-more --list
+
+# Codex skill（clawhub）
+npx clawhub@latest install codex-export-more
+
+# 或直接源码运行
+python3 scripts/export.py --list
+```
+
+发布步骤与回滚见 [docs/PUBLISH.md](docs/PUBLISH.md)。
 
 ## 使用方法
 

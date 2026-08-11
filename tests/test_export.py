@@ -14,8 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-import export as ex  # noqa: E402
-
+import export as ex
 
 SESSION_ID = "019f-test-0000-0000-000000000001"
 SESSION_ID2 = "019f-test-0000-0000-000000000002"
@@ -110,8 +109,7 @@ class ExportTestCase(unittest.TestCase):
             name or f"rollout-2026-08-10T00-00-00-{session_id}.jsonl"
         )
         with open(path, "w", encoding="utf-8") as f:
-            for entry in entries:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.writelines(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
         return path
 
     def export_text(self, out_path, **kwargs):
@@ -445,6 +443,37 @@ class ExportTestCase(unittest.TestCase):
         ex.watch_loop(SESSION_ID, str(out), interval=1, brief=True, sleep_fn=boom)
         text = out.read_text(encoding="utf-8")
         self.assertIn("如何发布文章？", text)
+
+    def test_header_contains_statistics(self):
+        self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "stats.md"
+        text = self.export_text(out, brief=True)
+        self.assertIn("- **Messages:** 2 用户 / 2 助手", text)
+        self.assertIn("- **Tool calls:** 1", text)
+        self.assertIn("- **Duration:**", text)
+
+    def test_append_records_file_offsets(self):
+        path = self.write_rollout(BASE_ENTRIES[:4])
+        out = Path(self._tmp.name) / "inc2.md"
+        self.export_text(out, brief=True, append=True)
+        state = json.loads(
+            Path(str(out) + ".state.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(str(path), state["file_offsets"])
+        self.assertEqual(state["file_offsets"][str(path)], path.stat().st_size)
+
+    def test_append_fallback_when_file_shrunk(self):
+        path = self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "shrunk.md"
+        self.export_text(out, brief=True, append=True)
+        # simulate a replaced/truncated rollout file
+        path.write_text("", encoding="utf-8")
+        self.write_rollout(BASE_ENTRIES[:2])
+        self.export_text(out, brief=True, append=True)  # must not crash
+        state = json.loads(
+            Path(str(out) + ".state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(state["file_offsets"][str(path)], path.stat().st_size)
 
 
 if __name__ == "__main__":
