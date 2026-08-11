@@ -870,11 +870,14 @@ def list_sessions(limit=15):
         print(f"    id: {sid}")
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    argv = list(sys.argv[1:] if argv is None else argv)
     positionals = []
     flags = []
     values = {}
-    argv = sys.argv[1:]
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -950,3 +953,8 @@ if __name__ == "__main__":
 
     export(session_id, out_path, brief=brief, since=since, until=until, grep=grep,
            append=append, redact=redact, fmt=fmt, interactive=interactive)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
