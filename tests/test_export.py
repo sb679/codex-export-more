@@ -454,6 +454,29 @@ class ExportTestCase(unittest.TestCase):
         self.assertIn("- **Tool calls:** 1", text)
         self.assertIn("- **Duration:**", text)
 
+    def test_append_records_file_offsets(self):
+        path = self.write_rollout(BASE_ENTRIES[:4])
+        out = Path(self._tmp.name) / "inc2.md"
+        self.export_text(out, brief=True, append=True)
+        state = json.loads(
+            Path(str(out) + ".state.json").read_text(encoding="utf-8")
+        )
+        self.assertIn(str(path), state["file_offsets"])
+        self.assertEqual(state["file_offsets"][str(path)], path.stat().st_size)
+
+    def test_append_fallback_when_file_shrunk(self):
+        path = self.write_rollout(BASE_ENTRIES)
+        out = Path(self._tmp.name) / "shrunk.md"
+        self.export_text(out, brief=True, append=True)
+        # simulate a replaced/truncated rollout file
+        path.write_text("", encoding="utf-8")
+        self.write_rollout(BASE_ENTRIES[:2])
+        self.export_text(out, brief=True, append=True)  # must not crash
+        state = json.loads(
+            Path(str(out) + ".state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(state["file_offsets"][str(path)], path.stat().st_size)
+
 
 if __name__ == "__main__":
     unittest.main()

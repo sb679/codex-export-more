@@ -91,6 +91,48 @@ def load_entries(paths):
     entries.sort(key=lambda e: str(e.get("timestamp") or ""))
     return entries
 
+def load_entries_tail(paths, offsets=None):
+    """Read only the new parts of rollout files based on recorded byte offsets.
+
+    Returns (entries, new_offsets). Files smaller than their recorded offset
+    (replaced or truncated) are read in full and re-indexed.
+    """
+    offsets = offsets or {}
+    entries = []
+    seen = set()
+    new_offsets = {}
+    for path in paths:
+        size = path.stat().st_size
+        offset = offsets.get(str(path))
+        if offset is None or offset < 0 or offset > size:
+            offset = 0  # unknown or stale offset -> full read
+        with open(path, encoding="utf-8") as f:
+            if offset > 0:
+                f.seek(offset)
+                first = f.readline()
+                if first and not first.endswith("\n"):
+                    first = ""  # partial line at the boundary: discard
+            else:
+                first = ""
+            lines = [first] if first else []
+            lines.extend(f)
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            key = entry_key(obj)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append(obj)
+        new_offsets[str(path)] = size
+    entries.sort(key=lambda e: str(e.get("timestamp") or ""))
+    return entries, new_offsets
+
 def parse_dt(value):
     """Parse a --since/--until value; naive values are treated as local time."""
     v = str(value).strip()
@@ -602,14 +644,12 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         )
         sys.exit(1)
 
-    entries = load_entries(paths)
-
     if interactive:
         if append:
             print("ERROR: --interactive cannot be combined with --append", file=sys.stderr)
             sys.exit(1)
         entries = interactive_select(
-            entries, input_fn=input_fn or input, print_fn=print
+            load_entries(paths), input_fn=input_fn or input, print_fn=print
         )
         # selection is explicit: disable automatic filters for the chosen entries
         brief, since, until, grep = False, None, None, None
@@ -621,6 +661,11 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
         out = Path(out_path)
         state_path = out.with_name(out.name + ".state.json")
         state = read_state(state_path)
+        if state and state.get("session_id") == session_id and out.exists():
+            offsets = state.get("file_offsets") or {}
+        else:
+            offsets = {}
+        entries, new_offsets = load_entries_tail(paths, offsets)
         last_ts = None
         last_ids = set()
 
@@ -698,10 +743,13 @@ def export(session_id, out_path=None, brief=False, since=None, until=None, grep=
             "format": fmt,
             "last_timestamp": max_ts,
             "last_ids": max_ids,
+            "file_offsets": new_offsets,
             "updated_at": datetime.now().astimezone().isoformat(),
         })
         return
 
+    if not interactive:
+        entries = load_entries(paths)
     sections = generate_sections(
         entries, brief=brief, since=since, until=until, grep=grep, redact=redact
     )
