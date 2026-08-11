@@ -20,6 +20,11 @@
 | R15 批量与合并 | `--sessions id1,id2,...` 多会话合成一份文档 | `feat: merge multiple sessions via --sessions` |
 | R16 自动增量 | `--watch [秒]` 定时轮询追加（Ctrl+C 停止） | `feat: --watch auto incremental polling mode` |
 | R17 文档同步 | README / SKILL / 本文档更新 | docs 提交 |
+| R18 导出统计 | 头部附加消息数/工具调用数/会话时长 | `feat: add message/tool/duration statistics to export header` |
+| R19 增量性能 | `--append` 按字节偏移只读新增尾部，文件变动自动回退全量 | `perf: tail-read rollout files on --append via byte offsets` |
+| R20 打包分发 | PyPI（pyproject+console script）、npm（Node 包装器）、clawhub 元数据 | `feat: packaging for PyPI, npm wrapper, clawhub-ready metadata, utf-8 console` |
+| R21 CI | 三平台 unittest + ruff lint，README 徽章 | `ci: three-platform tests, ruff lint, PyPI/npm publish workflow, lint fixes` |
+| R22 发布流水线 | 打 `v*` 标签自动发 PyPI/npm；clawhub 本地发布（见 PUBLISH.md） | 同上 |
 
 ## 需求变更确认记录
 
@@ -32,6 +37,9 @@
 - **交互选择**：`--interactive` 以“所选即所得”为准，不再叠加时间窗/关键词过滤；不能与 `--append` 组合。
 - **合并**：`--sessions` 至少两个会话，按会话分块（`## 📁 Session`），消息标题自动降级到三级标题。
 - **自动增量**：`--watch` 本质是循环执行 `--append`，间隔默认 30 秒（可传秒数），Ctrl+C 停止。
+- **统计信息**：仅统计导出可见的消息/工具调用与首尾时间差；合并导出时每个会话块各带一份统计。
+- **增量性能**：检查点 `file_offsets` 记录每个 rollout 文件的字节偏移；文件被截断/替换（大小小于偏移）时自动回退全量读并重建偏移。
+- **发布**：npm/PyPI/clawhub 三个渠道的详细步骤见 `docs/PUBLISH.md`；实际发布需要账号凭据，CI 需要配置 `PYPI_API_TOKEN` 与 `NPM_TOKEN` 两个 Secret。
 
 ## 开发流程
 
