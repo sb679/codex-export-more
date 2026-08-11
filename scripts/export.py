@@ -1,25 +1,107 @@
 #!/usr/bin/env python3
 """
 Export a Codex app/CLI session to Markdown.
+
 Usage: python3 scripts/export.py --list
        python3 scripts/export.py <session-id> [output.md] [--brief]
+       python3 scripts/export.py <session-id> [output.md] [options]
+
+Options:
+  -b, --brief           Only user + assistant messages (no tool calls/outputs).
+  --since <datetime>    Only include entries at/after this time (ISO 8601 or YYYY-MM-DD).
+  --until <datetime>    Only include entries at/before this time.
+  --grep <text>         Only include messages whose text contains <text> (case-insensitive);
+                        a matched user message pulls in its full turn (reply + tool calls).
+  -a, --append          Incremental export: append only messages newer than the last
+                        export. Progress is tracked in "<output>.state.json", so manual
+                        edits to the Markdown file are preserved.
+  -l, --list            List recent sessions.
+
+Environment:
+  CODEX_HOME            Codex data root (sessions, archived_sessions, state_5.sqlite).
+                        Defaults to ~/.codex.
 """
 
+import hashlib
 import json
-import sys
-import glob
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-def find_rollout(session_id):
-    pattern = os.path.expanduser(f"~/.codex/sessions/**/*{session_id}*.jsonl")
-    matches = glob.glob(pattern, recursive=True)
-    if not matches:
-        # also check archived
-        pattern2 = os.path.expanduser(f"~/.codex/archived_sessions/**/*{session_id}*.jsonl")
-        matches = glob.glob(pattern2, recursive=True)
-    return matches[0] if matches else None
+
+def get_codex_home():
+    """Return the Codex data root, honoring the $CODEX_HOME environment variable."""
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+def find_rollouts(session_id):
+    """Find every rollout file belonging to a session (sessions + archived)."""
+    codex_home = get_codex_home()
+    roots = [codex_home / "sessions", codex_home / "archived_sessions"]
+    matches = []
+    for root in roots:
+        if root.is_dir():
+            matches.extend(root.glob(f"**/*{session_id}*.jsonl"))
+    # Newest file last: continuations usually live in newer rollout files.
+    return sorted(set(matches), key=lambda p: p.stat().st_mtime)
+
+
+def entry_key(entry):
+    """Stable identity for a rollout entry, used for cross-file dedup."""
+    etype = entry.get("type")
+    payload = entry.get("payload") or {}
+    if etype == "response_item" and payload.get("id"):
+        return ("response_item", payload["id"])
+    if etype == "session_meta":
+        return ("session_meta", payload.get("session_id") or payload.get("id") or "")
+    digest = hashlib.sha256(
+        json.dumps(entry, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return (etype or "", digest)
+
+
+def load_entries(paths):
+    """Read and merge rollout files: dedup by identity, sort by timestamp."""
+    entries = []
+    seen = set()
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # tolerate a truncated tail line
+                key = entry_key(obj)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append(obj)
+    entries.sort(key=lambda e: str(e.get("timestamp") or ""))
+    return entries
+
+def parse_dt(value):
+    """Parse a --since/--until value; naive values are treated as local time."""
+    v = str(value).strip()
+    try:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        dt = datetime.strptime(v, "%Y-%m-%d")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt
+
+def parse_entry_ts(value):
+    """Parse a rollout entry timestamp; returns None if unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
 
 def get_text(content):
     """Extract readable text from content list."""
@@ -59,94 +141,232 @@ def format_tool_output(payload):
         out_fmt = out_fmt[:2000] + "\n... (truncated)"
     return f"```\n{out_fmt}\n```"
 
-def export(session_id, out_path=None, brief=False):
-    path = find_rollout(session_id)
-    if not path:
-        print(f"ERROR: session {session_id} not found in ~/.codex/sessions/", file=sys.stderr)
-        sys.exit(1)
-
-    entries = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                entries.append(json.loads(line))
-
-    # pull session meta
+def build_header(entries, session_id):
     meta = next((e for e in entries if e.get("type") == "session_meta"), {})
     meta_p = meta.get("payload", {})
-    title = meta_p.get("first_user_message") or session_id
     cwd = meta_p.get("cwd", "")
     model = meta_p.get("model_provider", "")
     originator = meta_p.get("originator", "")
     ts_raw = meta_p.get("timestamp", "")
     try:
-        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+        ts = (
+            datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M %Z")
+        )
     except Exception:
-        ts = ts_raw
-
-    lines = []
-    lines.append(f"# Codex Session Export\n")
-    lines.append(f"- **Session ID:** `{session_id}`")
-    lines.append(f"- **Time:** {ts}")
-    if originator: lines.append(f"- **Source:** {originator}")
-    if cwd: lines.append(f"- **Workspace:** `{cwd}`")
-    if model: lines.append(f"- **Model:** {model}")
+        ts = str(ts_raw)
+    lines = [
+        f"# Codex Session Export\n",
+        f"- **Session ID:** `{session_id}`",
+        f"- **Time:** {ts}",
+    ]
+    if originator:
+        lines.append(f"- **Source:** {originator}")
+    if cwd:
+        lines.append(f"- **Workspace:** `{cwd}`")
+    if model:
+        lines.append(f"- **Model:** {model}")
     lines.append("")
     lines.append("---\n")
+    return lines
 
-    pending_user_text = []
-    first_user_done = False
+
+def generate_sections(entries, brief=False, since=None, until=None, grep=None):
+    """Render exportable entries to Markdown sections.
+
+    - since/until: keep only entries inside the time window.
+    - grep: keep only messages whose text contains the keyword (case-insensitive);
+      a matched user message pulls in its full turn (reply + tool calls).
+    """
+    grep_lower = grep.lower() if grep else None
+    in_turn = False
+    sections = []
+
+    def in_window(entry):
+        dt = parse_entry_ts(entry.get("timestamp"))
+        if dt is None:
+            return True
+        if since is not None and dt < since:
+            return False
+        if until is not None and dt > until:
+            return False
+        return True
 
     for entry in entries:
-        etype = entry.get("type")
+        if entry.get("type") != "response_item":
+            continue
+        p = entry.get("payload") or {}
+        role = p.get("role")
+        ptype = p.get("type")
 
-        if etype == "response_item":
-            p = entry["payload"]
-            role = p.get("role")
-            ptype = p.get("type")
-            content = p.get("content")
+        if not in_window(entry):
+            in_turn = False
+            continue
 
-            if role == "user" and ptype == "message":
-                text = get_text(content)
-                if text:
-                    if not first_user_done:
-                        # first user message = the actual task prompt
-                        lines.append(f"## 👤 User\n\n{text}\n")
-                        first_user_done = True
-                    else:
-                        lines.append(f"## 👤 User\n\n{text}\n")
+        if ptype == "message":
+            text = get_text(p.get("content"))
+            if not text:
+                continue
+            matched = bool(grep_lower and grep_lower in text.lower())
+            if role == "user":
+                keep = (not grep_lower) or matched
+                in_turn = matched
+                if keep:
+                    sections.append(f"## 👤 User\n\n{text}\n")
+            elif role == "assistant":
+                if (not grep_lower) or matched or in_turn:
+                    sections.append(f"## 🤖 Codex\n\n{text}\n")
+            # developer / system messages are intentionally skipped
 
-            elif role == "assistant" and ptype == "message":
-                text = get_text(content)
-                if text:
-                    lines.append(f"## 🤖 Codex\n\n{text}\n")
+        elif ptype == "function_call" and not brief:
+            if not grep_lower or in_turn:
+                sections.append("### 🔧 Tool Call\n\n" + format_tool_call(p) + "\n")
+        elif ptype == "function_call_output" and not brief:
+            if not grep_lower or in_turn:
+                sections.append("### 📤 Tool Output\n\n" + format_tool_output(p) + "\n")
 
-            elif ptype == "function_call" and not brief:
-                text = format_tool_call(p)
-                lines.append(f"### 🔧 Tool Call\n\n{text}\n")
+    return sections
 
-            elif ptype == "function_call_output" and not brief:
-                text = format_tool_output(p)
-                lines.append(f"### 📤 Tool Output\n\n{text}\n")
 
-            # skip reasoning, developer system messages
+def last_position_of(entries):
+    """Return (max_timestamp, [ids]) of the newest response_item entries."""
+    max_ts = None
+    max_ids = []
+    for entry in entries:
+        if entry.get("type") != "response_item":
+            continue
+        ts_str = str(entry.get("timestamp") or "")
+        if max_ts is None or ts_str > max_ts:
+            max_ts = ts_str
+            max_ids = []
+        if ts_str == max_ts:
+            eid = (entry.get("payload") or {}).get("id")
+            if eid:
+                max_ids.append(eid)
+    return max_ts, max_ids
 
-    result = "\n".join(lines)
+
+def read_state(path):
+    """Read a checkpoint state file; returns None when missing or invalid."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def write_state(path, state):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def export(session_id, out_path=None, brief=False, since=None, until=None, grep=None, append=False):
+    paths = find_rollouts(session_id)
+    if not paths:
+        print(
+            f"ERROR: session {session_id} not found under {get_codex_home()} "
+            "(sessions/ or archived_sessions/)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    entries = load_entries(paths)
+
+    if append:
+        if not out_path:
+            print("ERROR: --append requires an output file path", file=sys.stderr)
+            sys.exit(1)
+        out = Path(out_path)
+        state_path = out.with_name(out.name + ".state.json")
+        state = read_state(state_path)
+        last_ts = None
+        last_ids = set()
+
+        def after_checkpoint(entry):
+            if entry.get("type") != "response_item":
+                return False
+            ts_str = str(entry.get("timestamp") or "")
+            if not last_ts or ts_str > last_ts:
+                return True
+            if ts_str == last_ts:
+                eid = (entry.get("payload") or {}).get("id")
+                return eid not in last_ids
+            return False
+
+        if state and state.get("session_id") == session_id:
+            last_ts = state.get("last_timestamp")
+            last_ids = set(state.get("last_ids") or [])
+            entries_filtered = [e for e in entries if after_checkpoint(e)]
+        elif out.exists():
+            if since is not None:
+                last_ts = since.astimezone(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%f"
+                )[:-3] + "Z"
+                print(
+                    f"Using --since {since.isoformat()} as the initial checkpoint "
+                    f"for the existing file.",
+                    file=sys.stderr,
+                )
+                entries_filtered = [e for e in entries if after_checkpoint(e)]
+            else:
+                print(
+                    "WARNING: no checkpoint for this file; assuming it is up to date "
+                    "and recording the current position. Re-run without --append "
+                    "to regenerate the file with the latest messages.",
+                    file=sys.stderr,
+                )
+                entries_filtered = []
+        else:
+            entries_filtered = entries
+
+        sections = generate_sections(
+            entries_filtered, brief=brief, since=since, until=until, grep=grep
+        )
+        if sections:
+            body = "\n".join(sections)
+            if out.exists():
+                existing = out.read_text(encoding="utf-8")
+                text = existing.rstrip("\n") + "\n\n" + body + "\n"
+            else:
+                text = "\n".join(build_header(entries, session_id)) + "\n" + body + "\n"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            print(f"Incremental export appended {len(sections)} section(s) to: {out}")
+        else:
+            print(f"Incremental export: no new messages for session {session_id}")
+
+        max_ts, max_ids = last_position_of(entries)
+        write_state(state_path, {
+            "session_id": session_id,
+            "out_path": str(out),
+            "brief": brief,
+            "last_timestamp": max_ts,
+            "last_ids": max_ids,
+            "updated_at": datetime.now().astimezone().isoformat(),
+        })
+        return
+
+    sections = generate_sections(
+        entries, brief=brief, since=since, until=until, grep=grep
+    )
+    result = "\n".join(build_header(entries, session_id) + sections)
 
     if out_path:
-        with open(out_path, "w") as f:
-            f.write(result)
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(result + "\n", encoding="utf-8")
         print(f"Exported to: {out_path}")
     else:
         print(result)
 
 def list_sessions(limit=15):
-    db = os.path.expanduser("~/.codex/state_5.sqlite")
-    if not os.path.exists(db):
-        print("No ~/.codex/state_5.sqlite found.")
+    db = get_codex_home() / "state_5.sqlite"
+    if not db.exists():
+        print(f"No {db} found.")
         return
-    con = sqlite3.connect(db)
+    con = sqlite3.connect(str(db))
     rows = con.execute(
         "SELECT id, title, source, created_at FROM threads ORDER BY created_at DESC LIMIT ?",
         (limit,)
@@ -167,20 +387,43 @@ def list_sessions(limit=15):
 
 
 if __name__ == "__main__":
-    flags = [a for a in sys.argv[1:] if a.startswith("-")]
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    positionals = []
+    flags = []
+    values = {}
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--since", "--until", "--grep"):
+            if i + 1 >= len(argv):
+                print(f"ERROR: {a} requires a value", file=sys.stderr)
+                sys.exit(1)
+            values[a] = argv[i + 1]
+            i += 2
+        elif a.startswith("-"):
+            flags.append(a)
+            i += 1
+        else:
+            positionals.append(a)
+            i += 1
+
     brief = "--brief" in flags or "-b" in flags
+    append = "--append" in flags or "-a" in flags
 
     if "--list" in flags or "-l" in flags:
         list_sessions()
         sys.exit(0)
 
-    if len(args) < 1:
+    if len(positionals) < 1:
         print("Usage:")
         print("  python3 scripts/export.py --list")
-        print("  python3 scripts/export.py <session-id> [output.md] [--brief]")
+        print("  python3 scripts/export.py <session-id> [output.md] [options]")
+        print("Options: --brief, --since <datetime>, --until <datetime>, --grep <text>, --append")
         sys.exit(1)
 
-    session_id = args[0]
-    out_path = args[1] if len(args) > 1 else None
-    export(session_id, out_path, brief=brief)
+    session_id = positionals[0]
+    out_path = positionals[1] if len(positionals) > 1 else None
+    since = parse_dt(values["--since"]) if "--since" in values else None
+    until = parse_dt(values["--until"]) if "--until" in values else None
+    grep = values.get("--grep")
+    export(session_id, out_path, brief=brief, since=since, until=until, grep=grep, append=append)
